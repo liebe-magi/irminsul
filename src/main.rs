@@ -18,7 +18,7 @@ use axum::{
 };
 use model::*;
 use rmcp::{
-    ServerHandler,
+    ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{CallToolResult, ServerCapabilities, ServerConfig},
     tool, tool_handler, tool_router,
@@ -49,6 +49,14 @@ struct Agent {
     permissions: Vec<Permission>,
 }
 
+// stdio はローカルの起動者を信頼する。HTTP の認証設定とは別に明示的に許可する。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalAgent {
+    name: String,
+    permissions: Vec<Permission>,
+}
+
 #[derive(Clone)]
 struct Akasha {
     db: Arc<Mutex<Connection>>,
@@ -66,6 +74,15 @@ impl ServerHandler for Akasha {
 }
 
 impl Akasha {
+    fn new(db: Arc<Mutex<Connection>>, actor: String, permissions: Vec<Permission>) -> Self {
+        Self {
+            db,
+            actor,
+            permissions,
+            tool_router: Self::tool_router(),
+        }
+    }
+
     async fn execute(
         &self,
         permission: Permission,
@@ -141,7 +158,13 @@ impl Akasha {
 
 type SetupError = Box<dyn std::error::Error>;
 
-fn app(mut db: Connection, agents: Vec<Agent>) -> Result<Router, SetupError> {
+fn prepare(mut db: Connection) -> Result<Arc<Mutex<Connection>>, SetupError> {
+    db.execute_batch("PRAGMA foreign_keys = ON;")?;
+    store::migrate(&mut db)?;
+    Ok(Arc::new(Mutex::new(db)))
+}
+
+fn app(db: Connection, agents: Vec<Agent>) -> Result<Router, SetupError> {
     let mut names = HashSet::new();
     let mut services = HashMap::new();
     if agents.is_empty() {
@@ -156,16 +179,9 @@ fn app(mut db: Connection, agents: Vec<Agent>) -> Result<Router, SetupError> {
             return Err("invalid agent name or token".into());
         }
     }
-    db.execute_batch("PRAGMA foreign_keys = ON;")?;
-    store::migrate(&mut db)?;
-    let db = Arc::new(Mutex::new(db));
+    let db = prepare(db)?;
     for agent in agents {
-        let server = Akasha {
-            db: db.clone(),
-            actor: agent.name,
-            permissions: agent.permissions,
-            tool_router: Akasha::tool_router(),
-        };
+        let server = Akasha::new(db.clone(), agent.name, agent.permissions);
         let config = StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
             .with_json_response(true)
@@ -203,18 +219,35 @@ fn app(mut db: Connection, agents: Vec<Agent>) -> Result<Router, SetupError> {
 
 #[tokio::main]
 async fn main() -> Result<(), SetupError> {
-    let dir = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .ok_or("usage: irminsul <data-directory>")?,
-    )
-    .canonicalize()?;
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let (stdio, path) = match args.as_slice() {
+        [path] if path != "--stdio" => (false, path),
+        [flag, path] if flag == "--stdio" => (true, path),
+        _ => return Err("usage: irminsul [--stdio] <data-directory>".into()),
+    };
+    let dir = PathBuf::from(path).canonicalize()?;
     if dir.starts_with(env!("CARGO_MANIFEST_DIR")) {
         return Err("choose a data directory outside the repository".into());
     }
+    let database = dir.join("irminsul.sqlite3");
+    if stdio {
+        let agent: LocalAgent = serde_json::from_slice(&std::fs::read(dir.join("stdio.json"))?)
+            .map_err(|_| "invalid stdio.json")?;
+        if agent.name.trim().is_empty() {
+            return Err("empty stdio agent name".into());
+        }
+        let db = prepare(Connection::open(database)?)?;
+        let server = Akasha::new(db, agent.name, agent.permissions);
+        server
+            .serve(rmcp::transport::stdio())
+            .await?
+            .waiting()
+            .await?;
+        return Ok(());
+    }
     let agents = serde_json::from_slice(&std::fs::read(dir.join("agents.json"))?)
         .map_err(|_| "invalid agents.json")?;
-    let router = app(Connection::open(dir.join("irminsul.sqlite3"))?, agents)?;
+    let router = app(Connection::open(database)?, agents)?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8765").await?;
     eprintln!("Irminsul http://127.0.0.1:8765/mcp");
     axum::serve(listener, router).await?;

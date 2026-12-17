@@ -19,7 +19,27 @@ direnv exec . cargo clippy --locked --all-targets -- -D warnings
 
 テストは一時 DB とループバックの空きポートを使います。公式 Rust SDK の2クライアントで、カメラの購入・色の訂正・売却、権限、同時更新を検証します。外部のエージェントや API キーは不要です。
 
-## ローカルで試す
+## T3 Code から試す（stdio）
+
+同じ端末で複数のエージェントから試す場合、T3 Code のプロジェクト単位の MCP 設定に `irminsul` を一つ登録します。T3 Code から必要時に起動でき、HTTP サーバーの常駐は不要です。
+
+初回の準備例です。fish で実行し、未使用のディレクトリを選んでください。
+
+```fish
+direnv exec . cargo build --release --locked
+set data_dir "$HOME/Library/Application Support/Irminsul/t3-test"
+mkdir -p -m 700 "$data_dir"
+install -m 700 target/release/irminsul "$data_dir/irminsul"
+printf '{"name":"%s","permissions":["read","record","correct","history"]}\n' (hostname) >? "$data_dir/stdio.json"
+```
+
+MCP のコマンドに配置した実行ファイルの絶対パス、引数に `--stdio` とデータディレクトリの絶対パスを別々に指定します。登録前から開いている会話にツールが表示されない場合は、新しい会話で試してください。
+
+接続試験では Antigravity で架空の記録を保存し、Codex から別名で検索・訂正して履歴を確認できました。Antigravity の `auto` モードでは、検索でも T3 Code から実行の承認を求められることがあります。
+
+この設定では同じディレクトリから起動した接続が記録者名・権限・DB を共有します。プロバイダーを追加するときは同じ範囲を許可してよいか確認してください。接続ごとに権限を分ける場合は次の HTTP 方式を使います。
+
+## ローカルで試す（Streamable HTTP）
 
 fish で試験用のディレクトリと接続元ごとのトークンを作ります。起動後は Ctrl+C で停止できます。同じ DB で再開するには最後の行だけを再実行します。
 
