@@ -1,0 +1,272 @@
+use super::*;
+use rmcp::{
+    RoleClient, ServiceExt,
+    model::{CallToolRequestParams, object},
+    service::RunningService,
+    transport::{
+        StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
+    },
+};
+use uuid::Uuid;
+
+type Client = RunningService<RoleClient, ()>;
+
+fn agent(name: &str, permissions: Vec<Permission>) -> Agent {
+    Agent {
+        name: name.to_owned(),
+        token: Uuid::new_v4().to_string(),
+        permissions,
+    }
+}
+
+async fn start(agents: Vec<Agent>) -> String {
+    let app = app(Connection::open_in_memory().unwrap(), agents).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    url
+}
+
+async fn connect(url: &str, token: String) -> Result<Client, SetupError> {
+    let config = StreamableHttpClientTransportConfig::with_uri(url.to_owned()).auth_header(token);
+    Ok(
+        ().serve(StreamableHttpClientTransport::from_config(config))
+            .await?,
+    )
+}
+
+async fn call(client: &Client, tool: &'static str, args: Value) -> Value {
+    let result = client
+        .call_tool(CallToolRequestParams::new(tool).with_arguments(object(args)))
+        .await
+        .unwrap();
+    let value = result.structured_content.unwrap();
+    assert_eq!(result.is_error, Some(value.get("error").is_some()));
+    value
+}
+
+const APRIL: &str = "2025-04-01T10:00:00+09:00";
+const MAY: &str = "2025-05-01T10:00:00+09:00";
+const JUNE: &str = "2025-06-01T10:00:00+09:00";
+
+fn fact(text: &str, reference: &str) -> Value {
+    json!({"text":text,"experienced_by":"owner",
+        "source":{"kind":"statement","reported_by":"owner","reference":reference}})
+}
+
+fn record(text: &str) -> Value {
+    json!({"request_id":Uuid::new_v4(),"topic":"camera-a","aliases":["前のカメラ"],
+        "fact":fact(text,"会話A#1"),"valid_from":APRIL})
+}
+
+fn correction(id: &Value) -> Value {
+    json!({"request_id":Uuid::new_v4(),"id":id,"version":1,"reason":"色の言い間違い",
+        "revision":{"correct":{"replacement":fact("銀色のカメラ","会話B#1")}}})
+}
+
+#[tokio::test]
+async fn two_mcp_clients_share_the_camera_timeline() {
+    use Permission::*;
+    let a = agent("a", vec![Read, Record, Correct, History]);
+    let b = agent("b", vec![Read]);
+    let tokens = (a.token.clone(), b.token.clone());
+    let url = start(vec![a, b]).await;
+    let a = connect(&url, tokens.0).await.unwrap();
+    let b = connect(&url, tokens.1).await.unwrap();
+    assert_eq!(a.list_all_tools().await.unwrap().len(), 4);
+    let purchase = record("ＡＢＣ-123を購入");
+    let saved = call(&a, "memory_record", purchase.clone()).await;
+    assert_eq!(saved["version"], 1);
+    assert_eq!(call(&a, "memory_record", purchase.clone()).await, saved);
+    assert_eq!(
+        call(&b, "memory_record", purchase).await["error"],
+        "forbidden"
+    );
+    let owner = call(&a, "memory_record", record("所有中")).await;
+    let color = call(&a, "memory_record", record("白いカメラ")).await;
+    let original = call(&b, "memory_get", json!({"key":"前のカメラ"})).await;
+    assert_eq!(original["records"].as_array().unwrap().len(), 3);
+    assert_eq!(original["records"][0]["recorded_by"], "a");
+    assert_eq!(
+        original["records"][0]["fact"]["source"]["reference"],
+        "会話A#1"
+    );
+    assert_eq!(original["records"][2]["fact"]["text"], "白いカメラ");
+
+    let edit = correction(&color["id"]);
+    assert_eq!(
+        call(&b, "memory_correct", edit.clone()).await["error"],
+        "forbidden"
+    );
+    let corrected = call(&a, "memory_correct", edit.clone()).await;
+    assert_eq!(corrected["old"]["status"], "withdrawn");
+    assert_eq!(call(&a, "memory_correct", edit).await, corrected);
+    assert_eq!(
+        call(&a, "memory_correct", correction(&color["id"])).await["error"],
+        "version_conflict"
+    );
+    for query in ["白い", "白いカメラ", "売却理由"] {
+        assert_eq!(
+            call(&b, "memory_search", json!({"query":query})).await["records"],
+            json!([])
+        );
+    }
+    for query in ["銀色", "カメラ", "abc-123"] {
+        let result = call(&b, "memory_search", json!({"query":query,"at":APRIL})).await;
+        assert!(!result["records"].as_array().unwrap().is_empty());
+    }
+    let id = &color["id"];
+    assert_eq!(
+        call(&b, "memory_get", json!({"key":id,"at":APRIL})).await["records"],
+        json!([])
+    );
+    assert_eq!(
+        call(&b, "memory_get", json!({"key":id,"history":true})).await["error"],
+        "forbidden"
+    );
+    let history = call(&a, "memory_get", json!({"key":id,"history":true})).await;
+    assert_eq!(
+        history["records"][0]["revisions"][0]["reason"],
+        "色の言い間違い"
+    );
+    assert_eq!(history["records"][1]["fact"]["text"], "銀色のカメラ");
+
+    let sold = call(&a,"memory_correct",json!({"request_id":Uuid::new_v4(),"id":owner["id"],
+        "version":1,"reason":"本人申告","revision":{"change":{"at":JUNE,"replacement":fact("売却済み","会話C#1")}}})).await;
+    assert_eq!(sold["old"]["status"], "ended");
+    for (at, count) in [(MAY, 1), (JUNE, 0)] {
+        let result = call(&b, "memory_search", json!({"query":"所有","at":at})).await;
+        assert_eq!(result["records"].as_array().unwrap().len(), count);
+    }
+    let current = call(&b, "memory_get", json!({"key":"camera-a"})).await;
+    assert_eq!(current["records"].as_array().unwrap().len(), 3);
+    assert_eq!(current["records"][0]["id"], saved["id"]);
+    assert_eq!(current["records"][2]["fact"]["text"], "売却済み");
+    assert!(!current.to_string().contains("売却理由"));
+}
+
+#[tokio::test]
+async fn denied_reads_cover_search_alias_uuid_and_history() {
+    let writer = agent("writer", vec![Permission::Record]);
+    let token = writer.token.clone();
+    let url = start(vec![writer]).await;
+    assert!(connect(&url, Uuid::new_v4().to_string()).await.is_err());
+    let client = connect(&url, token).await.unwrap();
+    let item = call(&client, "memory_record", record("所有中")).await;
+    assert_eq!(item["version"], 1);
+    for (tool, args) in [
+        ("memory_search", json!({"query":"所有"})),
+        ("memory_search", json!({"query":"所有","history":true})),
+        ("memory_get", json!({"key":item["id"]})),
+        ("memory_get", json!({"key":"前のカメラ"})),
+        ("memory_get", json!({"key":"camera-a","history":true})),
+    ] {
+        assert_eq!(
+            call(&client, tool, args).await,
+            json!({"error":"forbidden"})
+        );
+    }
+}
+
+#[tokio::test]
+async fn concurrent_corrections_only_commit_once() {
+    use Permission::*;
+    let a = agent("a", vec![Read, Record, Correct]);
+    let b = agent("b", vec![Read, Correct]);
+    let tokens = (a.token.clone(), b.token.clone());
+    let url = start(vec![a, b]).await;
+    let a = connect(&url, tokens.0).await.unwrap();
+    let b = connect(&url, tokens.1).await.unwrap();
+    let original = call(&a, "memory_record", record("白いカメラ")).await;
+    let id = &original["id"];
+    let (left, right) = tokio::join!(
+        call(&a, "memory_correct", correction(id)),
+        call(&b, "memory_correct", correction(id))
+    );
+    let (winner, loser) = if left.get("error").is_some() {
+        (right, left)
+    } else {
+        (left, right)
+    };
+    assert_eq!(winner["new"]["version"], 1);
+    assert_eq!(loser["error"], "version_conflict");
+    let records = call(&b, "memory_search", json!({"query":"銀色"})).await;
+    assert_eq!(records["records"].as_array().unwrap().len(), 1);
+}
+
+fn save(db: &mut Connection, input: Value) -> Result<Value, store::Error> {
+    store::record(db, "a", serde_json::from_value(input).unwrap())
+}
+
+fn get(db: &Connection, input: Value) -> Value {
+    store::lookup(db, Lookup::Get(serde_json::from_value(input).unwrap())).unwrap()["records"]
+        .take()
+}
+
+#[test]
+fn restart_preserves_receipts_and_checks_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.sqlite3");
+    let payload = record("購入");
+    let mut db = Connection::open(&path).unwrap();
+    store::migrate(&mut db).unwrap();
+    let response = save(&mut db, payload.clone()).unwrap();
+    drop(db);
+    let mut db = Connection::open(&path).unwrap();
+    store::migrate(&mut db).unwrap();
+    assert_eq!(save(&mut db, payload.clone()).unwrap(), response);
+    let mut different = payload;
+    different["fact"]["text"] = json!("売却");
+    assert!(matches!(
+        save(&mut db, different),
+        Err(store::Error::Reused)
+    ));
+    assert_eq!(
+        get(&db, json!({"key":"camera-a"}))
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn failed_replacement_rolls_back_and_retraction_keeps_history() {
+    let mut db = Connection::open_in_memory().unwrap();
+    store::migrate(&mut db).unwrap();
+    let id = save(&mut db, record("白いカメラ")).unwrap()["id"].take();
+    let mut edit = correction(&id);
+    edit["revision"]["correct"]["replacement"]["text"] = json!(" ");
+    assert!(matches!(
+        store::correct(&mut db, "a", serde_json::from_value(edit).unwrap()),
+        Err(store::Error::Invalid)
+    ));
+    assert_eq!(get(&db, json!({"key":id}))[0]["version"], 1);
+    let input = json!({"request_id":Uuid::new_v4(),"id":id,"version":1,"reason":"別個体",
+        "revision":{"retract":{"source":{"kind":"observation","reference":"実測#1"}}}});
+    store::correct(&mut db, "a", serde_json::from_value(input).unwrap()).unwrap();
+    assert_eq!(get(&db, json!({"key":id,"at":MAY})), json!([]));
+    assert_eq!(
+        get(&db, json!({"key":id,"history":true}))[0]["status"],
+        "withdrawn"
+    );
+}
+
+#[test]
+fn ambiguous_aliases_and_unknown_start_are_not_guessed() {
+    let mut db = Connection::open_in_memory().unwrap();
+    store::migrate(&mut db).unwrap();
+    save(&mut db, record("購入")).unwrap();
+    let mut other = record("購入");
+    other["topic"] = json!("camera-b");
+    other["valid_from"] = Value::Null;
+    save(&mut db, other).unwrap();
+    let both = get(&db, json!({"key":"前のカメラ"}));
+    assert_eq!(both.as_array().unwrap().len(), 2);
+    assert_eq!(both[1]["valid_from"], Value::Null);
+    let past = get(&db, json!({"key":"前のカメラ","at":MAY}));
+    assert_eq!(past.as_array().unwrap().len(), 1);
+    assert_eq!(past[0]["topic"], "camera-a");
+}

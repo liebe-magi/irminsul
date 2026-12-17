@@ -1,0 +1,7 @@
+/target/
+*.db
+*.db-*
+*.sqlite*
+.env
+.env.*
+.direnv/

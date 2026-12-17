@@ -1,0 +1,93 @@
+use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Evidence {
+    Statement,
+    Document,
+    Observation,
+    Inference,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    pub kind: Evidence,
+    /// 会話の参照先、資料の版と箇所、実測条件、推論の根拠となった記録IDなど。
+    pub reference: String,
+    pub reported_by: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Fact {
+    /// 独立して訂正できる一つの主張。留保も残す。
+    pub text: String,
+    pub experienced_by: Option<String>,
+    pub source: Source,
+    pub occurred_at: Option<DateTime<Utc>>,
+    pub confirmed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Record {
+    /// 同じ操作の再送時にだけ再利用する。
+    pub request_id: Uuid,
+    /// 対象の一意なスラッグ。同名の別個体には別のスラッグを使う。
+    pub topic: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    pub fact: Fact,
+    /// 有効開始が不明なら省略。記録日時では補わない。
+    pub valid_from: Option<DateTime<Utc>>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Revision {
+    /// 誤りの訂正。元の有効期間に遡る。
+    Correct { replacement: Fact },
+    /// 状況の変化。旧記録の有効期間を閉じる。
+    Change {
+        at: DateTime<Utc>,
+        replacement: Fact,
+    },
+    /// 代わりの主張を作らず誤りを撤回する。
+    Retract { source: Source },
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Correct {
+    pub request_id: Uuid,
+    pub id: Uuid,
+    pub version: i64,
+    /// 変更の根拠。出来事そのものの理由とは区別する。
+    pub reason: String,
+    pub revision: Revision,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Search {
+    pub query: String,
+    /// 現在判明している事実に基づいて、この時点を調べる。
+    pub at: Option<DateTime<Utc>>,
+    /// 撤回を含む記録履歴。at とは併用不可。
+    #[serde(default)]
+    pub history: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Get {
+    /// 記録UUID、対象スラッグ、または別名。別名が曖昧なら全候補を返す。
+    pub key: String,
+    pub at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub history: bool,
+}
