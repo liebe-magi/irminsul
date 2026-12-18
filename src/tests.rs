@@ -312,3 +312,37 @@ async fn http_verifies_the_embedded_skill_and_rejects_unknown_uris() {
         );
     }
 }
+
+#[test]
+fn a_correction_invalidates_all_dependent_pages_and_blocks_a_stale_republish() {
+    use irminsul::wiki;
+    let mut db = Connection::open_in_memory().unwrap();
+    store::migrate(&mut db).unwrap();
+    let first = save(&mut db, record("白いカメラ")).unwrap();
+    let mut other = record("旅行に持参");
+    other["topic"] = json!("trip");
+    let second = save(&mut db, other).unwrap();
+    let page = json!({"topic":"trip","markdown":"# 旅の装備\n白い機材",
+        "sources":[{"id":first["id"],"version":1},{"id":second["id"],"version":1}]});
+    let publish = |db: &mut Connection| {
+        wiki::publish(db, "local", serde_json::from_value(page.clone()).unwrap())
+    };
+    publish(&mut db).unwrap();
+    store::correct(
+        &mut db,
+        "a",
+        serde_json::from_value(correction(&first["id"])).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(publish(&mut db), Err(store::Error::Conflict)));
+    let index = wiki::index(&db).unwrap();
+    assert_eq!(index["pages"][1]["state"], "stale");
+    assert!(index["pages"][1]["title"].is_null());
+    let result = store::lookup(
+        &db,
+        Lookup::Get(serde_json::from_value(json!({"key":"trip"})).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(result["wiki"][0]["invalidated"][0]["current_version"], 2);
+    assert!(!result.to_string().contains("白い"));
+}

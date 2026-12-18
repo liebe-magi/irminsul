@@ -4,7 +4,7 @@ Irminsul（世界樹）は、一人の利用者が複数のAIエージェント�
 
 たとえば「前のカメラを手放したのはいつ？」「買い直すなら何に注意する？」には、それぞれ売却記録と当時の判断が必要です。記録に理由がなければ、エージェントは理由を推測で補わず、分かる範囲を答えます。
 
-**v0.2.0 開発版** は Rust と SQLite で動くローカルの MCP サーバーと CLI です。日常の記憶を MCP で共有し、データディレクトリでエージェントが記憶を整理する Dreaming を試せます。検証には架空のデータを使います。実データの投入、リモート公開、自動取り込みはまだ対象外です。
+**v0.3.0 開発版** は Rust と SQLite で動くローカルの MCP サーバーと CLI です。日常の記憶を MCP で共有し、データディレクトリでエージェントが記憶を整理する Dreaming を試せます。検証には架空のデータを使います。実データの投入、リモート公開、自動取り込みはまだ対象外です。
 
 ## 開発と検証
 
@@ -43,9 +43,26 @@ irminsul inspect camera-a --history
 - `record` と `correct` は MCP と同じ JSON 引数を標準入力から読みます。正本の変更には CLI を使い、直接の SQL 操作は読み取りに限ります。
 - 確認を終えたら、最初に取得した `after` と `through` を `irminsul finish-dream <after> <through>` に渡します。詳しくは[差分管理と完了手順](docs/runtime.md#ローカル-cli-と手動-dreaming)を参照してください。
 
+### Wiki を登録して検索する
+
+上で作った試験環境で、原記録に基づく説明を登録します。ここでは fish と `jq` を使います。作業用の Markdown は自動で共有されません。`wiki-publish` が明示的に受け取った本文・根拠・確認事項を、同じ世界樹のすべての接続元に配信します。
+
+```fish
+printf '%s\n' '# 旅行機材' '試験会話1で、カメラの色は白と申告された。' > wiki/camera-a.md
+irminsul inspect camera-a | jq --rawfile body wiki/camera-a.md '{topic:"camera-a", markdown:$body, sources:[.records[0] | {id,version}], questions:[]}' | irminsul wiki-publish
+irminsul wiki-index
+irminsul search 旅行機材
+```
+
+「旅行機材」は Wiki だけにある語です。検索結果の `records` が空でも、`wiki` から説明と根拠を取得できます。実際の登録時は説明に使った記録の ID と版だけを列挙し、未解決の点を `questions` に含めます。同じトピックを再登録するとページ全体が置き換わります。
+
+- 記録を追加すると、次の Dreaming まで Wiki と未反映の現行記録（`unreflected`）を合わせて読めます。
+- 引用した記録が訂正・撤回されたり、有効期間が終了したりすると、古い説明は検索から外れます。再整理には [Wiki の状態と確認手順](docs/runtime.md#wiki-と未反映の記憶)を使います。
+- MCP の `memory_search` と `memory_get` でも同じ情報を取得できます。時点指定・履歴の照会には現在の Wiki を含めません。
+
 ### バックアップと旧版からの移行
 
-**新版の MCP で起動すると DB は自動的にスキーマ 2 へ更新され、旧版では開けなくなります。** 旧環境を残して試すには、先に新版 CLI でバックアップを取り、新しい場所へ復元します。次の例は上の作業ディレクトリで `jq` を使います。
+**新版の MCP で起動すると DB は自動的にスキーマ 3 へ更新され、旧版では開けなくなります。** 旧環境を残して試すには、先に新版 CLI でバックアップを取り、新しい場所へ復元します。次の例は上の作業ディレクトリで `jq` を使います。
 
 ```fish
 set snapshot (irminsul backup | jq -r .backup)
@@ -53,7 +70,9 @@ irminsul restore "$snapshot" "$work/restored" (hostname)
 irminsul --dir "$work/restored" check
 ```
 
-バックアップの対象は SQLite DB です。原資料、Wiki、整理報告、保留事項、接続設定は別途保管してください。復元先には新しい stdio 設定が作られます。
+バックアップは登録版の Wiki と確認事項を含む SQLite DB が対象です。原資料、作業用 Markdown、整理報告、保留ファイル、接続設定は別途保管してください。復元先には新しい stdio 設定と最新の作業指示・Skill が作られます。
+
+旧版の作業ファイルは自動では登録されません。復元先へ必要なものを移し、`wiki-index` で未登録のトピックを確認して、根拠を照合してから登録します。既存ディレクトリで DB だけを更新する場合は、作業指示と Dreaming 用 Skill も差分を確認して更新してください。
 
 ## 公式 Skill の使い方
 

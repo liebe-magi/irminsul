@@ -129,6 +129,60 @@ fn stdio_serves_the_local_skill_and_only_its_public_resource() {
 }
 
 #[test]
+fn served_skill_revision_examples_work_as_memory_correct_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("stdio.json"), r#"{"name":"local"}"#).unwrap();
+    let mut client = Client::start(dir.path());
+    let read = client.request(
+        2,
+        "resources/read",
+        json!({"uri":"skill://irminsul/SKILL.md"}),
+    );
+    let skill = read["contents"][0]["text"].as_str().unwrap();
+    let mut kinds = Vec::new();
+    let mut seq = 3;
+    for block in skill.split("```json").skip(1) {
+        let mut args: Value = serde_json::from_str(block.split_once("```").unwrap().0).unwrap();
+        let Some(revision) = args.get("revision") else {
+            continue;
+        };
+        let kind = revision.as_object().unwrap().keys().next().unwrap().clone();
+        let (original, status) = match kind.as_str() {
+            "change" => ("カメラを所有している", "ended"),
+            "correct" => ("カメラの色は白", "withdrawn"),
+            "retract" => ("カメラの購入日は2025年4月1日", "withdrawn"),
+            _ => panic!("unexpected revision: {revision}"),
+        };
+        let created = client.request(
+            seq,
+            "tools/call",
+            json!({"name":"memory_record","arguments":{
+                "request_id":uuid::Uuid::new_v4(),"topic":"camera",
+                "valid_from":"2025-04-01T10:00:00+09:00",
+                "fact":{"text":original,"source":{"kind":"statement","reference":"試験会話0"}}
+            }}),
+        );
+        assert_eq!(created["isError"], false, "{created}");
+        uuid::Uuid::parse_str(args["id"].as_str().unwrap()).unwrap();
+        args["id"] = created["structuredContent"]["id"].clone();
+        let result = client.request(
+            seq + 1,
+            "tools/call",
+            json!({"name":"memory_correct","arguments":args}),
+        );
+        assert_eq!(result["isError"], false, "{result}");
+        let receipt = &result["structuredContent"];
+        assert_eq!(receipt["old"]["status"], status);
+        assert_eq!(receipt["new"].is_null(), kind == "retract");
+        kinds.push(kind);
+        seq += 2;
+    }
+    client.close();
+    kinds.sort();
+    assert_eq!(kinds, ["change", "correct", "retract"]);
+}
+
+#[test]
 fn local_dreaming_corrects_a_record_while_mcp_is_connected() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("tree");
@@ -183,4 +237,94 @@ fn local_dreaming_corrects_a_record_while_mcp_is_connected() {
     assert_eq!(records[0]["fact"]["text"], "若草色");
     assert_eq!(records[0]["previous_id"], *id);
     mcp.close();
+}
+
+#[test]
+fn mcp_combines_wiki_questions_and_new_records_until_a_citation_is_retracted() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("tree");
+    let cli = || Command::new(env!("CARGO_BIN_EXE_irminsul"));
+    assert!(
+        cli()
+            .arg("init")
+            .arg(&dir)
+            .arg("local")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let mut client = Client::start(&dir);
+    let mut seq = 1;
+    let mut call = |name: &str, arguments: Value| {
+        seq += 1;
+        let response = client.request(
+            seq,
+            "tools/call",
+            json!({"name":name,"arguments":arguments}),
+        );
+        assert_eq!(response["isError"], false, "{response}");
+        response["structuredContent"].clone()
+    };
+    let record = |text: &str, reference: &str| {
+        json!({"request_id":uuid::Uuid::new_v4(),"topic":"sheet-p30",
+        "fact":{"text":text,"source":{"kind":"document","reference":reference}}})
+    };
+    let port = call("memory_record", record("港の物置", "当番表"));
+    let hill = call("memory_record", record("丘の物置", "引き継ぎ票"));
+    let page = json!({"topic":"sheet-p30","markdown":"# 星空シート\n所在は未確定",
+        "sources":[{"id":port["id"],"version":1},{"id":hill["id"],"version":1}],
+        "questions":["港と丘のどちらにあるか"]});
+    let mut publish = cli()
+        .current_dir(&dir)
+        .arg("wiki-publish")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    write!(publish.stdin.take().unwrap(), "{page}").unwrap();
+    assert!(publish.wait_with_output().unwrap().status.success());
+    let matched = call("memory_search", json!({"query":"港の物置"}));
+    assert_eq!(matched["records"].as_array().unwrap().len(), 1);
+    assert_eq!(matched["wiki"][0]["questions"], page["questions"]);
+    assert_eq!(matched["wiki"][0]["sources"].as_array().unwrap().len(), 2);
+    let added = call("memory_record", record("鍵は返却済み", "台帳"));
+    // 変更を確認しても、ページに反映するまでは検索時の補足が必要。
+    assert!(
+        cli()
+            .current_dir(&dir)
+            .args(["finish-dream", "0", "3"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let result = call("memory_search", json!({"query":"星空シート"}));
+    assert_eq!(result["records"], json!([]));
+    assert_eq!(result["wiki"][0]["state"], "partial");
+    assert_eq!(result["wiki"][0]["unreflected"][0]["id"], added["id"]);
+    assert_eq!(
+        result["wiki"][0]["unreflected"][0]["fact"]["source"]["reference"],
+        "台帳"
+    );
+    call(
+        "memory_correct",
+        json!({"request_id":uuid::Uuid::new_v4(),"id":port["id"],"version":1,
+        "reason":"対象の取り違え","revision":{"retract":{"source":{"kind":"statement","reference":"本人"}}}}),
+    );
+    let stale = call("memory_get", json!({"key":"sheet-p30"}));
+    assert_eq!(stale["wiki"][0]["state"], "stale");
+    assert_eq!(stale["wiki"][0]["invalidated"][0]["id"], port["id"]);
+    assert_eq!(stale["wiki"][0]["invalidated"][0]["withdrawn"], true);
+    assert_eq!(stale["wiki"][0]["unreflected"], stale["records"]);
+    assert!(stale["wiki"][0].get("markdown").is_none());
+    assert!(stale["wiki"][0].get("questions").is_none());
+    assert!(!stale.to_string().contains("港"));
+    for query in ["星空シート", "港"] {
+        assert_eq!(
+            call("memory_search", json!({"query":query})),
+            json!({"records":[],"wiki":[]})
+        );
+    }
+    client.close();
 }

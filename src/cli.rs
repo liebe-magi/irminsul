@@ -3,6 +3,7 @@ use irminsul::{
     dreaming,
     model::{Get, Search},
     store::{self, Lookup},
+    wiki,
 };
 use serde_json::Value;
 use std::{io, path::Path};
@@ -14,6 +15,9 @@ irminsul restore <backup> <new-directory> <name>
 irminsul [--dir <data-directory>] <command>    Default: working directory
 
   stats | check | backup
+  wiki-index                                    List topics and page freshness
+  wiki-publish                                  Read one Wiki page as JSON from stdin
+  wiki-unpublish <topic>                        Remove only the published page
   changes --since-last-dream                    Up to 100 changes, no acknowledgement
   finish-dream <after> <through>                Mark the reviewed range complete
   inspect <key> [--history | --at <RFC3339>]
@@ -29,6 +33,9 @@ pub fn is_command(arg: &str) -> bool {
             | "stats"
             | "check"
             | "backup"
+            | "wiki-index"
+            | "wiki-publish"
+            | "wiki-unpublish"
             | "changes"
             | "finish-dream"
             | "inspect"
@@ -48,20 +55,34 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
         _ => (".", args),
     };
     let dir = workspace::data_dir(Path::new(dir))?;
-    let writable = matches!(args, ["record" | "correct"] | ["finish-dream", _, _]);
+    let writable = matches!(
+        args,
+        ["record" | "correct" | "wiki-publish"] | ["wiki-unpublish", _] | ["finish-dream", _, _]
+    );
     let mut db = workspace::open(&dir.join(workspace::DB), writable)?;
     match args {
         ["check"] => return workspace::check(&db),
         ["backup"] => return workspace::backup(&dir, &db),
         _ => (),
     }
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 2 {
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != store::SCHEMA {
         return Err(
-            "expected schema 2. For schema 1, use backup and restore into a new directory".into(),
+            "expected schema 3. For older versions, use backup and restore into a new directory"
+                .into(),
         );
     }
     let value = match args {
         ["stats"] => dreaming::stats(&db)?,
+        ["wiki-index"] => wiki::index(&db)?,
+        ["wiki-unpublish", topic] => {
+            local_actor(&dir)?;
+            wiki::unpublish(&db, topic)?
+        }
+        ["wiki-publish"] => wiki::publish(
+            &mut db,
+            &local_actor(&dir)?,
+            serde_json::from_reader(io::stdin().lock())?,
+        )?,
         ["changes", "--since-last-dream"] => dreaming::changes(&db)?,
         ["finish-dream", after, through] => dreaming::finish(
             &mut db,

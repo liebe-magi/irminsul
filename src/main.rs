@@ -93,7 +93,7 @@ impl Akasha {
     }
 
     #[tool(
-        description = "本文・対象・別名の部分一致検索。atで過去の実態、historyで撤回を含む申告履歴を調べる。"
+        description = "記録・対象・別名・Wikiの部分一致検索。通常はwiki内の未反映記録と要確認事項も読む。atは過去の実態、historyは撤回を含む申告履歴。"
     )]
     async fn memory_search(&self, Parameters(req): Parameters<Search>) -> CallToolResult {
         self.execute(move |db, _| store::lookup(db, Lookup::Search(req)))
@@ -101,7 +101,7 @@ impl Akasha {
     }
 
     #[tool(
-        description = "UUID・スラッグ・別名から原文と出典を取得する。history=trueで訂正経緯を確認する。"
+        description = "UUID・スラッグ・別名から原文と出典を取得する。通常は関連Wikiと未反映の記録も返す。history=trueで訂正経緯を確認する。"
     )]
     async fn memory_get(&self, Parameters(req): Parameters<Get>) -> CallToolResult {
         self.execute(move |db, _| store::lookup(db, Lookup::Get(req)))

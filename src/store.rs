@@ -25,34 +25,38 @@ pub enum Error {
     Schema,
 }
 
-type Result<T> = std::result::Result<T, Error>;
+pub(crate) type Result<T> = std::result::Result<T, Error>;
+pub const SCHEMA: i64 = 3;
 
 pub fn migrate(db: &mut Connection) -> Result<()> {
     db.execute_batch("PRAGMA foreign_keys = ON;")?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version = tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?;
-    match version {
-        0 => {
-            tx.execute_batch(include_str!("schema.sql"))?;
-            tx.execute_batch(include_str!("dreaming.sql"))?;
-        }
-        1 => tx.execute_batch(include_str!("dreaming.sql"))?,
-        2 => (),
-        _ => return Err(Error::Schema),
+    if !(0..=SCHEMA).contains(&version) {
+        return Err(Error::Schema);
+    }
+    if version < 1 {
+        tx.execute_batch(include_str!("schema.sql"))?;
+    }
+    if version < 2 {
+        tx.execute_batch(include_str!("dreaming.sql"))?;
+    }
+    if version < 3 {
+        tx.execute_batch(include_str!("wiki.sql"))?;
     }
     tx.commit()?;
     Ok(())
 }
 
-fn timestamp(time: DateTime<Utc>) -> String {
+pub(crate) fn timestamp(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
 
-fn normalize(s: &str) -> String {
+pub(crate) fn normalize(s: &str) -> String {
     s.trim().nfkc().collect::<String>().to_lowercase()
 }
 
-fn check(s: &str) -> Result<()> {
+pub(crate) fn check(s: &str) -> Result<()> {
     if s.trim().is_empty() || s.contains('\0') {
         return Err(Error::Invalid);
     }
@@ -253,8 +257,9 @@ pub fn lookup(db: &Connection, lookup: Lookup) -> Result<Value> {
     if history && at.is_some() {
         return Err(Error::Invalid);
     }
-    let now = timestamp(Utc::now());
-    let when = at.map(timestamp).unwrap_or_else(|| now.clone());
+    // 正本の読み出しと Wiki の版検査の間に他の接続の訂正を挟まない。
+    let tx = db.unchecked_transaction()?;
+    let when = timestamp(at.unwrap_or_else(Utc::now));
     let mut needle = key.clone();
     let predicate = if exact {
         if let Ok(id) = Uuid::parse_str(&key) {
@@ -283,13 +288,26 @@ pub fn lookup(db: &Connection, lookup: Lookup) -> Result<Value> {
             AND (valid_until IS NULL OR ?4 < valid_until)))
          ORDER BY recorded_at, rowid"
     );
-    let mut stmt = db.prepare(&sql)?;
-    let mut rows = stmt.query(params![needle, key, history, when, at.is_some()])?;
+    let mut stmt = tx.prepare(&sql)?;
+    let rows = stmt.query(params![needle, key, history, when, at.is_some()])?;
+    let records = read_records(rows, &when, history)?;
+    if history || at.is_some() {
+        return Ok(json!({"records":records}));
+    }
+    let wiki = crate::wiki::lookup(&tx, &key, exact, &records, &when)?;
+    Ok(json!({"records":records,"wiki":wiki}))
+}
+
+pub(crate) fn read_records(
+    mut rows: rusqlite::Rows<'_>,
+    when: &str,
+    history: bool,
+) -> Result<Vec<Value>> {
     let mut records = vec![];
     while let Some(r) = rows.next()? {
         let start = r.get::<_, Option<String>>(3)?;
         let end = r.get::<_, Option<String>>(4)?;
-        let status = status(r.get(8)?, end.as_deref(), start.as_deref(), &when);
+        let status = status(r.get(8)?, end.as_deref(), start.as_deref(), when);
         let mut record = json!({
             "id":r.get::<_,String>(0)?, "topic":r.get::<_,String>(1)?,
             "fact":serde_json::from_str::<Value>(&r.get::<_,String>(2)?)?,
@@ -303,5 +321,5 @@ pub fn lookup(db: &Connection, lookup: Lookup) -> Result<Value> {
         }
         records.push(record);
     }
-    Ok(json!({"records":records}))
+    Ok(records)
 }

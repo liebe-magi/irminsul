@@ -117,7 +117,7 @@ fn backup_includes_uncheckpointed_v1_writes_and_upgrades_only_the_copy() {
     cli(root.path(), &["restore", file, "copy", "local"], None).unwrap();
     assert_eq!(cli(root.path(), &["check"], None).unwrap()["schema"], 1);
     let dir = root.path().join("copy");
-    assert_eq!(cli(&dir, &["check"], None).unwrap()["schema"], 2);
+    assert_eq!(cli(&dir, &["check"], None).unwrap()["schema"], 3);
     let changes = cli(&dir, &["changes", "--since-last-dream"], None).unwrap();
     assert_eq!(changes["changes"][0]["id"], saved["id"]);
     assert_eq!(
@@ -161,4 +161,116 @@ fn pages_cannot_skip_unseen_changes() {
     let next = dreaming::changes(&db).unwrap();
     assert_eq!(next["after"], 100);
     assert_eq!(next["changes"][0]["seq"], 101);
+}
+
+#[test]
+fn published_wiki_is_searchable_restorable_and_separate_from_working_files() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "local"], None).unwrap();
+    let dir = root.path().join("tree");
+    let cmd = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let publish = |page: &Value| cli(&dir, &["wiki-publish"], Some(page));
+    let saved = cli(&dir, &["record"], Some(&record())).unwrap();
+    let source = json!({"id":saved["id"],"version":1});
+    let mut page = json!({"topic":"camera-a","markdown":"# 旅行機材\nＡＢＣ-123 の装備","sources":[source],
+        "questions":["持ち出す日は未定"]});
+    std::fs::write(dir.join("wiki/draft.md"), "未公開の下書き").unwrap();
+    assert_eq!(cmd(&["wiki-index"])["pages"][0]["state"], "missing");
+    publish(&page).unwrap();
+    assert_eq!(
+        cmd(&["wiki-index"])["pages"][0],
+        json!({"topic":"camera-a","title":"旅行機材","state":"current"})
+    );
+    for query in ["旅行", "abc-123", "持ち出す日"] {
+        let result = cmd(&["search", query]);
+        assert_eq!(result["records"], json!([]));
+        assert_eq!(result["wiki"][0]["markdown"], page["markdown"]);
+        assert_eq!(result["wiki"][0]["questions"], page["questions"]);
+    }
+    assert_eq!(cmd(&["search", "未公開"])["wiki"], json!([]));
+    assert_eq!(cmd(&["inspect", "旅行機材"])["wiki"], json!([]));
+    assert_eq!(
+        cmd(&["inspect", "前のカメラ"])["wiki"][0]["sources"],
+        json!([source])
+    );
+    assert_eq!(
+        cmd(&["inspect", saved["id"].as_str().unwrap()])["wiki"][0]["state"],
+        "current"
+    );
+    assert!(
+        cmd(&["inspect", "camera-a", "--history"])
+            .get("wiki")
+            .is_none()
+    );
+    assert!(
+        cmd(&["search", "旅行", "--at", "2025-02-01T00:00:00Z"])
+            .get("wiki")
+            .is_none()
+    );
+
+    for invalid in [
+        json!([]),
+        json!([source, source]),
+        json!([{"id":saved["id"],"version":10}]),
+        json!([{"id":Uuid::new_v4(),"version":1}]),
+    ] {
+        let mut bad = page.clone();
+        bad["sources"] = invalid;
+        bad["markdown"] = json!("置換失敗");
+        assert!(publish(&bad).is_err());
+    }
+    assert_eq!(
+        cmd(&["search", "旅行機材"])["wiki"][0]["markdown"],
+        page["markdown"]
+    );
+    page["markdown"] = json!("# 散歩道具");
+    page["questions"] = json!([]);
+    publish(&page).unwrap();
+    assert_eq!(cmd(&["search", "旅行機材"])["wiki"], json!([]));
+    assert_eq!(cmd(&["stats"])["pending_changes"], 1);
+    let backup = cmd(&["backup"]);
+    cli(
+        root.path(),
+        &[
+            "restore",
+            backup["backup"].as_str().unwrap(),
+            "copy",
+            "local",
+        ],
+        None,
+    )
+    .unwrap();
+    let restored = cli(&root.path().join("copy"), &["search", "散歩道具"], None).unwrap();
+    assert_eq!(restored["wiki"][0]["markdown"], page["markdown"]);
+    cmd(&["wiki-unpublish", "camera-a"]);
+    assert_eq!(cmd(&["search", "散歩道具"])["wiki"], json!([]));
+    assert_eq!(
+        cmd(&["inspect", "camera-a"])["records"][0]["id"],
+        saved["id"]
+    );
+}
+
+#[test]
+fn schema_two_migration_retains_dream_position_and_lists_unpublished_topics() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = Connection::open(root.path().join("irminsul.sqlite3")).unwrap();
+    db.execute_batch(include_str!("../src/schema.sql")).unwrap();
+    db.execute_batch(include_str!("../src/dreaming.sql"))
+        .unwrap();
+    store::record(&mut db, "a", serde_json::from_value(record()).unwrap()).unwrap();
+    dreaming::finish(&mut db, "a", 0, 1).unwrap();
+    let file = cli(root.path(), &["backup"], None).unwrap();
+    cli(
+        root.path(),
+        &["restore", file["backup"].as_str().unwrap(), "new", "local"],
+        None,
+    )
+    .unwrap();
+    let dir = root.path().join("new");
+    assert_eq!(cli(&dir, &["stats"], None).unwrap()["last_dream"], 1);
+    assert_eq!(
+        cli(&dir, &["wiki-index"], None).unwrap()["pages"][0]["state"],
+        "missing"
+    );
+    assert_eq!(cli(root.path(), &["check"], None).unwrap()["schema"], 2);
 }

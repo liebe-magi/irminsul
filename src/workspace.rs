@@ -32,7 +32,7 @@ pub fn open(path: &Path, writable: bool) -> Result<Connection, SetupError> {
 
 fn verify(db: &Connection) -> Result<i64, SetupError> {
     let version = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
-    if !matches!(version, 1 | 2) {
+    if !(1..=store::SCHEMA).contains(&version) {
         return Err(store::Error::Schema.into());
     }
     db.prepare("SELECT id, topic, version, fact, revisions FROM memories LIMIT 0")?;
@@ -46,12 +46,26 @@ fn verify(db: &Connection) -> Result<i64, SetupError> {
         [],
         |r| r.get(0),
     )?;
-    if !matches!((version, triggers), (1, 1) | (2, 3)) {
+    if !matches!((version, triggers), (1, 1) | (2 | 3, 3)) {
         return Err(store::Error::Schema.into());
     }
-    if version == 2 {
+    if version >= 2 {
         db.prepare("SELECT seq, memory_id, version FROM dream_changes LIMIT 0")?;
         db.prepare("SELECT through_seq, actor, completed_at FROM dream_runs LIMIT 0")?;
+    }
+    if version >= 3 {
+        db.prepare("SELECT topic, markdown, questions, searchable, published_at, published_by FROM wiki_pages LIMIT 0")?;
+        db.prepare("SELECT topic, invalid, expires_at FROM wiki_dependencies LIMIT 0")?;
+        db.prepare("SELECT rowid FROM wiki_fulltext WHERE wiki_fulltext MATCH ?1")?;
+        let count: i64 = db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='wiki_pages'
+             AND name IN ('wiki_insert','wiki_delete')",
+            [],
+            |r| r.get(0),
+        )?;
+        if count != 2 {
+            return Err(store::Error::Schema.into());
+        }
     }
     let result: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if result != "ok" || db.prepare("PRAGMA foreign_key_check")?.exists([])? {
@@ -82,12 +96,18 @@ fn snapshot(db: &Connection, target: &Path, upgrade: bool) -> Result<(), SetupEr
     if upgrade {
         store::migrate(&mut copy)?;
     }
-    verify(&copy)?;
+    let version = verify(&copy)?;
     // 外部コンテンツの FTS5 索引と正本の一致もコピー側で検査する。
     copy.execute(
         "INSERT INTO fulltext(fulltext, rank) VALUES('integrity-check', 1)",
         [],
     )?;
+    if version >= 3 {
+        copy.execute(
+            "INSERT INTO wiki_fulltext(wiki_fulltext, rank) VALUES('integrity-check', 1)",
+            [],
+        )?;
+    }
     drop(copy);
     temp.as_file().sync_all()?;
     temp.persist_noclobber(target)?;
