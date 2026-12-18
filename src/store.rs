@@ -28,10 +28,16 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 pub fn migrate(db: &mut Connection) -> Result<()> {
+    db.execute_batch("PRAGMA foreign_keys = ON;")?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    match tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? {
-        0 => tx.execute_batch(include_str!("schema.sql"))?,
-        1 => (),
+    let version = tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?;
+    match version {
+        0 => {
+            tx.execute_batch(include_str!("schema.sql"))?;
+            tx.execute_batch(include_str!("dreaming.sql"))?;
+        }
+        1 => tx.execute_batch(include_str!("dreaming.sql"))?,
+        2 => (),
         _ => return Err(Error::Schema),
     }
     tx.commit()?;

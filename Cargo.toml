@@ -1,6 +1,6 @@
 [package]
 name = "irminsul"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 
@@ -8,11 +8,12 @@ publish = false
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 rmcp = { version = "3.15", features = ["transport-streamable-http-server", "transport-io"] }
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 schemars = { version = "1", features = ["chrono04", "uuid1"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
 unicode-normalization = "0.1"
@@ -20,4 +21,3 @@ uuid = { version = "1", features = ["serde", "v4"] }
 
 [dev-dependencies]
 rmcp = { version = "3.15", features = ["transport-streamable-http-client-reqwest"] }
-tempfile = "3"

@@ -1,12 +1,12 @@
-mod model;
+mod cli;
 mod skill;
-mod store;
 #[cfg(test)]
 mod tests;
+mod workspace;
 
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::Path,
     sync::{Arc, Mutex},
 };
 
@@ -17,7 +17,7 @@ use axum::{
     response::IntoResponse,
     routing::any,
 };
-use model::*;
+use irminsul::{model::*, store};
 use rmcp::{
     ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -120,7 +120,6 @@ impl Akasha {
 type SetupError = Box<dyn std::error::Error>;
 
 fn prepare(mut db: Connection) -> Result<Arc<Mutex<Connection>>, SetupError> {
-    db.execute_batch("PRAGMA foreign_keys = ON;")?;
     store::migrate(&mut db)?;
     Ok(Arc::new(Mutex::new(db)))
 }
@@ -178,27 +177,60 @@ fn app(db: Connection, agents: Vec<Agent>) -> Result<Router, SetupError> {
     ))
 }
 
-#[tokio::main]
-async fn main() -> Result<(), SetupError> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let (stdio, path) = match args.as_slice() {
-        [path] if path != "--stdio" => (false, path),
-        [flag, path] if flag == "--stdio" => (true, path),
-        _ => return Err("usage: irminsul [--stdio] <data-directory>".into()),
-    };
-    let dir = PathBuf::from(path).canonicalize()?;
-    if dir.starts_with(env!("CARGO_MANIFEST_DIR")) {
-        return Err("choose a data directory outside the repository".into());
+fn local_actor(dir: &Path) -> Result<String, SetupError> {
+    let agent: LocalAgent = serde_json::from_slice(&std::fs::read(dir.join("stdio.json"))?)
+        .map_err(|_| "invalid stdio.json: expected only {name}. All connections have full memory access.")?;
+    if agent.name.trim().is_empty() {
+        return Err("empty stdio agent name".into());
     }
-    let database = dir.join("irminsul.sqlite3");
-    if stdio {
-        let agent: LocalAgent = serde_json::from_slice(&std::fs::read(dir.join("stdio.json"))?)
-            .map_err(|_| "invalid stdio.json: expected only {name}. All connections have full memory access.")?;
-        if agent.name.trim().is_empty() {
-            return Err("empty stdio agent name".into());
+    Ok(agent.name)
+}
+
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::ExitCode::FAILURE
         }
+    }
+}
+
+fn run() -> Result<(), SetupError> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if matches!(args.as_slice(), [flag] if flag == "--help" || flag == "-h") {
+        println!("{}", cli::USAGE);
+        return Ok(());
+    }
+    if args
+        .first()
+        .and_then(|s| s.to_str())
+        .is_some_and(cli::is_command)
+    {
+        let args: Vec<_> = args
+            .iter()
+            .map(|s| s.to_str().ok_or("expected UTF-8 arguments"))
+            .collect::<Result<_, _>>()?;
+        println!("{}", cli::run(&args)?);
+        return Ok(());
+    }
+    let (stdio, path) = match args.as_slice() {
+        [path] if path != "--stdio" && path != "--http" => (false, path),
+        [flag, path] if flag == "--stdio" => (true, path),
+        [flag, path] if flag == "--http" => (false, path),
+        _ => return Err(cli::USAGE.into()),
+    };
+    let dir = workspace::data_dir(Path::new(path))?;
+    serve(&dir, stdio)
+}
+
+#[tokio::main]
+async fn serve(dir: &Path, stdio: bool) -> Result<(), SetupError> {
+    let database = dir.join(workspace::DB);
+    if stdio {
+        let actor = local_actor(dir)?;
         let db = prepare(Connection::open(database)?)?;
-        let server = Akasha::new(db, agent.name);
+        let server = Akasha::new(db, actor);
         server
             .serve(rmcp::transport::stdio())
             .await?

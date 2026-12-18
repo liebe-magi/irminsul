@@ -127,3 +127,60 @@ fn stdio_serves_the_local_skill_and_only_its_public_resource() {
     assert_eq!(read["contents"][0]["mimeType"], "text/markdown");
     client.close();
 }
+
+#[test]
+fn local_dreaming_corrects_a_record_while_mcp_is_connected() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("tree");
+    let cli = || Command::new(env!("CARGO_BIN_EXE_irminsul"));
+    assert!(
+        cli()
+            .arg("init")
+            .arg(&dir)
+            .arg("local")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let mut mcp = Client::start(&dir);
+    let response = mcp.request(
+        2,
+        "tools/call",
+        json!({"name":"memory_record","arguments":{
+            "request_id":uuid::Uuid::new_v4(),"topic":"kite",
+            "fact":{"text":"瑠璃色","source":{"kind":"statement","reference":"風#1"}}
+        }}),
+    );
+    let id = &response["structuredContent"]["id"];
+    let output = cli()
+        .current_dir(&dir)
+        .args(["changes", "--since-last-dream"])
+        .output()
+        .unwrap();
+    let pending: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(pending["changes"][0]["id"], *id);
+    let mut child = cli()
+        .current_dir(&dir)
+        .arg("correct")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let correction = json!({"id":id,"version":1,"request_id":uuid::Uuid::new_v4(),
+    "reason":"本人による訂正","revision":{"correct":{"replacement":{
+        "text":"若草色","source":{"kind":"statement","reference":"風#2"}
+    }}}});
+    write!(child.stdin.take().unwrap(), "{correction}").unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+    let current = mcp.request(
+        3,
+        "tools/call",
+        json!({"name":"memory_get","arguments":{"key":"kite"}}),
+    );
+    let records = &current["structuredContent"]["records"];
+    assert_eq!(records.as_array().unwrap().len(), 1);
+    assert_eq!(records[0]["fact"]["text"], "若草色");
+    assert_eq!(records[0]["previous_id"], *id);
+    mcp.close();
+}

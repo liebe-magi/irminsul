@@ -4,7 +4,7 @@ Irminsul（世界樹）は、一人の利用者が複数のAIエージェント�
 
 たとえば「前のカメラを手放したのはいつ？」「買い直すなら何に注意する？」には、それぞれ売却記録と当時の判断が必要です。記録に理由がなければ、エージェントは理由を推測で補わず、分かる範囲を答えます。
 
-**v0.1.0 開発版** は Rust と SQLite で動くローカル専用の MCP サーバーです。架空のデータで、複数の接続元から記録・検索・取得・訂正を試せます。実データの投入、リモート公開、自動取り込みはまだ対象外です。
+**v0.2.0 開発版** は Rust と SQLite で動くローカルの MCP サーバーと CLI です。日常の記憶を MCP で共有し、データディレクトリでエージェントが記憶を整理する Dreaming を試せます。検証には架空のデータを使います。実データの投入、リモート公開、自動取り込みはまだ対象外です。
 
 ## 開発と検証
 
@@ -18,6 +18,42 @@ direnv exec . cargo clippy --locked --all-targets -- -D warnings
 ```
 
 テストは一時 DB とループバックの空きポートを使います。公式 Rust SDK の2クライアントで、カメラの購入・色の訂正・売却、接続認証、履歴の共有、同時更新を検証します。外部のエージェントや API キーは不要です。
+
+## 手動で Dreaming を試す
+
+リポジトリ直下から fish で実行します。初期化先には、リポジトリ外の未使用のパスを指定します。
+
+```fish
+direnv exec . cargo build --release --locked
+set -lx PATH "$PWD/target/release" $PATH
+set work (mktemp -d)
+irminsul init "$work/tree" (hostname)
+cd "$work/tree"
+printf '%s\n' '{"request_id":"2ab15b12-510b-428f-bacb-36f0b70a4314","topic":"camera-a","fact":{"text":"カメラは白色","source":{"kind":"statement","reference":"試験会話1"}}}' | irminsul record
+irminsul check
+irminsul stats
+irminsul changes --since-last-dream
+irminsul inspect camera-a --history
+```
+
+作成した `tree` をエージェントの作業ディレクトリにし、同じ実行ファイルを PATH から呼べるようにします。「Dreaming を実行して、前回からの変更を原資料と照合し、判断と保留事項を報告して」と依頼してください。MCP サーバーの起動は不要です。
+
+- [作業指示](assets/workspace.md)と [irminsul-dreaming Skill](assets/irminsul-dreaming/SKILL.md) が `AGENTS.md` と `.agents/skills/irminsul-dreaming/SKILL.md` に配置されます。Dreaming 用 Skill はローカル専用です。
+- `sources/` に許可した原資料を置きます。エージェントは関連記録を調べ、`wiki/` に根拠付きの説明、`dreaming/reports/` に作業結果、`dreaming/proposals/` に保留事項を残します。
+- `record` と `correct` は MCP と同じ JSON 引数を標準入力から読みます。正本の変更には CLI を使い、直接の SQL 操作は読み取りに限ります。
+- 確認を終えたら、最初に取得した `after` と `through` を `irminsul finish-dream <after> <through>` に渡します。詳しくは[差分管理と完了手順](docs/runtime.md#ローカル-cli-と手動-dreaming)を参照してください。
+
+### バックアップと旧版からの移行
+
+**新版の MCP で起動すると DB は自動的にスキーマ 2 へ更新され、旧版では開けなくなります。** 旧環境を残して試すには、先に新版 CLI でバックアップを取り、新しい場所へ復元します。次の例は上の作業ディレクトリで `jq` を使います。
+
+```fish
+set snapshot (irminsul backup | jq -r .backup)
+irminsul restore "$snapshot" "$work/restored" (hostname)
+irminsul --dir "$work/restored" check
+```
+
+バックアップの対象は SQLite DB です。原資料、Wiki、整理報告、保留事項、接続設定は別途保管してください。復元先には新しい stdio 設定が作られます。
 
 ## 公式 Skill の使い方
 
@@ -38,7 +74,7 @@ cp -n .agents/skills/irminsul/SKILL.md "$project/.agents/skills/irminsul/"
 
 個人の世界樹では、接続を許可したすべてのエージェントが同じ記録を読み書きできます。他のエージェントの記録も訂正・撤回でき、履歴を指定すると撤回済みの記録や訂正理由も読めます。信頼する接続元だけを登録してください。
 
-旧形式の `permissions` が残っていると起動できません。既存環境では[旧設定からの移行](docs/runtime.md#旧設定からの移行)を確認してください。DB の移行は不要です。
+旧形式の `permissions` が残っていると起動できません。既存環境では[旧設定からの移行](docs/runtime.md#旧設定からの移行)を確認してください。設定変更と DB の更新は別々に行います。
 
 ## T3 Code から試す（stdio）
 
@@ -49,9 +85,9 @@ cp -n .agents/skills/irminsul/SKILL.md "$project/.agents/skills/irminsul/"
 ```fish
 direnv exec . cargo build --release --locked
 set data_dir "$HOME/Library/Application Support/Irminsul/t3-test"
-mkdir -p -m 700 "$data_dir"
-install -m 700 target/release/irminsul "$data_dir/irminsul"
-printf '{"name":"%s"}\n' (hostname) >? "$data_dir/stdio.json"
+mkdir -p -m 700 (dirname "$data_dir")
+target/release/irminsul init "$data_dir" (hostname)
+and install -m 700 target/release/irminsul "$data_dir/irminsul"
 ```
 
 MCP のコマンドに配置した実行ファイルの絶対パス、引数に `--stdio` とデータディレクトリの絶対パスを別々に指定します。登録前から開いている会話にツールが表示されない場合は、新しい会話で試してください。
