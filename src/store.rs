@@ -238,20 +238,10 @@ pub enum Lookup {
     Get(Get),
 }
 
-impl Lookup {
-    pub fn history(&self) -> bool {
-        match self {
-            Self::Search(req) => req.history,
-            Self::Get(req) => req.history,
-        }
-    }
-}
-
 pub fn lookup(db: &Connection, lookup: Lookup) -> Result<Value> {
-    let history = lookup.history();
-    let (key, at, exact) = match lookup {
-        Lookup::Search(req) => (normalize(&req.query), req.at, false),
-        Lookup::Get(req) => (normalize(&req.key), req.at, true),
+    let (key, at, exact, history) = match lookup {
+        Lookup::Search(req) => (normalize(&req.query), req.at, false, req.history),
+        Lookup::Get(req) => (normalize(&req.key), req.at, true, req.history),
     };
     check(&key)?;
     if history && at.is_some() {

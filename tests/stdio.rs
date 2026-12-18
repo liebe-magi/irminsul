@@ -56,7 +56,7 @@ impl Client {
 }
 
 #[test]
-fn two_stdio_processes_share_committed_records_and_enforce_local_permissions() {
+fn two_stdio_processes_require_config_and_share_committed_records() {
     let dir = tempfile::tempdir().unwrap();
     let missing = Command::new(env!("CARGO_BIN_EXE_irminsul"))
         .arg("--stdio")
@@ -65,11 +65,7 @@ fn two_stdio_processes_share_committed_records_and_enforce_local_permissions() {
         .unwrap();
     assert!(!missing.status.success());
     assert!(!dir.path().join("irminsul.sqlite3").exists());
-    std::fs::write(
-        dir.path().join("stdio.json"),
-        r#"{"name":"local","permissions":["record","read"]}"#,
-    )
-    .unwrap();
+    std::fs::write(dir.path().join("stdio.json"), r#"{"name":"local"}"#).unwrap();
     let mut a = Client::start(dir.path());
     let mut b = Client::start(dir.path());
     assert_eq!(
@@ -95,12 +91,39 @@ fn two_stdio_processes_share_committed_records_and_enforce_local_permissions() {
     let record = &found["structuredContent"]["records"][0];
     assert_eq!(record["recorded_by"], "local");
     assert_eq!(record["id"], created["structuredContent"]["id"]);
-    let denied = b.request(
+    let history = b.request(
         3,
         "tools/call",
         json!({"name":"memory_get","arguments":{"key":"camera","history":true}}),
     );
-    assert_eq!(denied["structuredContent"]["error"], "forbidden");
+    let entry = &history["structuredContent"]["records"][0];
+    assert_eq!(entry["id"], record["id"]);
+    assert_eq!(entry["revisions"], json!([]));
     a.close();
     b.close();
+}
+
+#[test]
+fn stdio_serves_the_local_skill_and_only_its_public_resource() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("stdio.json"), r#"{"name":"local"}"#).unwrap();
+    let mut client = Client::start(dir.path());
+    let uri = "skill://irminsul/SKILL.md";
+    let local = include_str!("../.agents/skills/irminsul/SKILL.md");
+    let list = client.request(2, "skills/list", json!({}));
+    let skill = client.request(3, "skills/get", json!({"uri":uri}))["skill"].take();
+    assert_eq!(list["skills"], json!([skill]));
+    assert_eq!(skill["uri"], uri);
+    assert_eq!(skill["frontmatter"]["name"], "irminsul");
+    let description = skill["frontmatter"]["description"].as_str().unwrap();
+    assert!(local.replace("\r\n", "\n").starts_with(&format!(
+        "---\nname: irminsul\ndescription: {description}\n---\n"
+    )));
+    let resources = client.request(4, "resources/list", json!({}));
+    assert_eq!(resources["resources"].as_array().unwrap().len(), 1);
+    assert_eq!(resources["resources"][0]["uri"], uri);
+    let read = client.request(5, "resources/read", json!({"uri":uri}));
+    assert_eq!(read["contents"][0]["text"], local);
+    assert_eq!(read["contents"][0]["mimeType"], "text/markdown");
+    client.close();
 }

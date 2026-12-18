@@ -11,11 +11,10 @@ use uuid::Uuid;
 
 type Client = RunningService<RoleClient, ()>;
 
-fn agent(name: &str, permissions: Vec<Permission>) -> Agent {
+fn agent(name: &str) -> Agent {
     Agent {
         name: name.to_owned(),
         token: Uuid::new_v4().to_string(),
-        permissions,
     }
 }
 
@@ -68,9 +67,8 @@ fn correction(id: &Value) -> Value {
 
 #[tokio::test]
 async fn two_mcp_clients_share_the_camera_timeline() {
-    use Permission::*;
-    let a = agent("a", vec![Read, Record, Correct, History]);
-    let b = agent("b", vec![Read]);
+    let a = agent("a");
+    let b = agent("b");
     let tokens = (a.token.clone(), b.token.clone());
     let url = start(vec![a, b]).await;
     let a = connect(&url, tokens.0).await.unwrap();
@@ -79,16 +77,13 @@ async fn two_mcp_clients_share_the_camera_timeline() {
     let purchase = record("ＡＢＣ-123を購入");
     let saved = call(&a, "memory_record", purchase.clone()).await;
     assert_eq!(saved["version"], 1);
-    assert_eq!(call(&a, "memory_record", purchase.clone()).await, saved);
-    assert_eq!(
-        call(&b, "memory_record", purchase).await["error"],
-        "forbidden"
-    );
-    let owner = call(&a, "memory_record", record("所有中")).await;
+    assert_eq!(call(&a, "memory_record", purchase).await, saved);
+    let owner = call(&b, "memory_record", record("所有中")).await;
     let color = call(&a, "memory_record", record("白いカメラ")).await;
     let original = call(&b, "memory_get", json!({"key":"前のカメラ"})).await;
     assert_eq!(original["records"].as_array().unwrap().len(), 3);
     assert_eq!(original["records"][0]["recorded_by"], "a");
+    assert_eq!(original["records"][1]["recorded_by"], "b");
     assert_eq!(
         original["records"][0]["fact"]["source"]["reference"],
         "会話A#1"
@@ -96,13 +91,9 @@ async fn two_mcp_clients_share_the_camera_timeline() {
     assert_eq!(original["records"][2]["fact"]["text"], "白いカメラ");
 
     let edit = correction(&color["id"]);
-    assert_eq!(
-        call(&b, "memory_correct", edit.clone()).await["error"],
-        "forbidden"
-    );
-    let corrected = call(&a, "memory_correct", edit.clone()).await;
+    let corrected = call(&b, "memory_correct", edit.clone()).await;
     assert_eq!(corrected["old"]["status"], "withdrawn");
-    assert_eq!(call(&a, "memory_correct", edit).await, corrected);
+    assert_eq!(call(&b, "memory_correct", edit).await, corrected);
     assert_eq!(
         call(&a, "memory_correct", correction(&color["id"])).await["error"],
         "version_conflict"
@@ -122,16 +113,18 @@ async fn two_mcp_clients_share_the_camera_timeline() {
         call(&b, "memory_get", json!({"key":id,"at":APRIL})).await["records"],
         json!([])
     );
-    assert_eq!(
-        call(&b, "memory_get", json!({"key":id,"history":true})).await["error"],
-        "forbidden"
-    );
     let history = call(&a, "memory_get", json!({"key":id,"history":true})).await;
+    let withdrawn = call(&b, "memory_search", json!({"query":"白い","history":true})).await;
+    assert_eq!(withdrawn["records"], json!([history["records"][0]]));
+    assert_eq!(history["records"][0]["status"], "withdrawn");
+    assert_eq!(history["records"][0]["recorded_by"], "a");
+    assert_eq!(history["records"][0]["revisions"][0]["by"], "b");
     assert_eq!(
         history["records"][0]["revisions"][0]["reason"],
         "色の言い間違い"
     );
     assert_eq!(history["records"][1]["fact"]["text"], "銀色のカメラ");
+    assert_eq!(history["records"][1]["recorded_by"], "b");
 
     let sold = call(&a,"memory_correct",json!({"request_id":Uuid::new_v4(),"id":owner["id"],
         "version":1,"reason":"本人申告","revision":{"change":{"at":JUNE,"replacement":fact("売却済み","会話C#1")}}})).await;
@@ -148,33 +141,32 @@ async fn two_mcp_clients_share_the_camera_timeline() {
 }
 
 #[tokio::test]
-async fn denied_reads_cover_search_alias_uuid_and_history() {
-    let writer = agent("writer", vec![Permission::Record]);
-    let token = writer.token.clone();
-    let url = start(vec![writer]).await;
+async fn http_requires_a_registered_token() {
+    let a = agent("a");
+    let token = a.token.clone();
+    let url = start(vec![a]).await;
+    assert!(
+        ().serve(StreamableHttpClientTransport::from_uri(url.clone()))
+            .await
+            .is_err()
+    );
     assert!(connect(&url, Uuid::new_v4().to_string()).await.is_err());
-    let client = connect(&url, token).await.unwrap();
-    let item = call(&client, "memory_record", record("所有中")).await;
-    assert_eq!(item["version"], 1);
-    for (tool, args) in [
-        ("memory_search", json!({"query":"所有"})),
-        ("memory_search", json!({"query":"所有","history":true})),
-        ("memory_get", json!({"key":item["id"]})),
-        ("memory_get", json!({"key":"前のカメラ"})),
-        ("memory_get", json!({"key":"camera-a","history":true})),
-    ] {
-        assert_eq!(
-            call(&client, tool, args).await,
-            json!({"error":"forbidden"})
-        );
-    }
+    connect(&url, token).await.unwrap();
+}
+
+#[test]
+fn legacy_permissions_cannot_silently_expand_access() {
+    let config = json!([{"name":"a","token":Uuid::new_v4(),"permissions":["read"]}]);
+    assert!(serde_json::from_value::<Vec<Agent>>(config).is_err());
+    assert!(
+        serde_json::from_value::<LocalAgent>(json!({"name":"a","permissions":["read"]})).is_err()
+    );
 }
 
 #[tokio::test]
 async fn concurrent_corrections_only_commit_once() {
-    use Permission::*;
-    let a = agent("a", vec![Read, Record, Correct]);
-    let b = agent("b", vec![Read, Correct]);
+    let a = agent("a");
+    let b = agent("b");
     let tokens = (a.token.clone(), b.token.clone());
     let url = start(vec![a, b]).await;
     let a = connect(&url, tokens.0).await.unwrap();
@@ -269,4 +261,54 @@ fn ambiguous_aliases_and_unknown_start_are_not_guessed() {
     let past = get(&db, json!({"key":"前のカメラ","at":MAY}));
     assert_eq!(past.as_array().unwrap().len(), 1);
     assert_eq!(past[0]["topic"], "camera-a");
+}
+
+#[tokio::test]
+async fn http_verifies_the_embedded_skill_and_rejects_unknown_uris() {
+    use rmcp::model::{
+        GetSkillRequestParams, ReadResourceRequestParams, ResourceContents, SkillResources,
+    };
+
+    let reader = agent("reader");
+    let token = reader.token.clone();
+    let url = start(vec![reader]).await;
+    let client = connect(&url, token).await.unwrap();
+    let skills = client.list_all_skills().await.unwrap();
+    assert_eq!(skills.len(), 1);
+    let skill = &skills[0];
+    skill.validate().unwrap();
+    let fetched = client
+        .get_skill(GetSkillRequestParams::new(&skill.uri))
+        .await
+        .unwrap();
+    assert_eq!(fetched.skill, *skill);
+    let SkillResources::Files(files) = &skill.resources else {
+        panic!("expected a static manifest")
+    };
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].uri, skill.uri);
+    let result = client
+        .read_resource(ReadResourceRequestParams::new(&skill.uri))
+        .await
+        .unwrap();
+    let ResourceContents::TextResourceContents { text, .. } = &result.contents[0] else {
+        panic!("expected Markdown")
+    };
+    assert_eq!(text, include_str!("../.agents/skills/irminsul/SKILL.md"));
+    files[0].verify(text.as_bytes()).unwrap();
+
+    for uri in ["skill://irminsul/../stdio.json", "file:///irminsul.sqlite3"] {
+        assert!(
+            client
+                .read_resource(ReadResourceRequestParams::new(uri))
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .get_skill(GetSkillRequestParams::new(uri))
+                .await
+                .is_err()
+        );
+    }
 }
