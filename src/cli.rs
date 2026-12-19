@@ -1,4 +1,4 @@
-use crate::{SetupError, local_actor, workspace};
+use crate::{SetupError, local_actor, sources, workspace};
 use irminsul::{
     dreaming,
     model::{Get, Search},
@@ -15,6 +15,12 @@ irminsul restore <backup> <new-directory> <name>
 irminsul [--dir <data-directory>] <command>    Default: working directory
 
   stats | check | backup
+  source-register <key>                         Register a file relative to sources/
+  source-index [--verify]                       List latest versions and review status
+  source-inspect <id>                           Show version history and linked memories
+  source-read <id> <version>                    Read verified Markdown
+  source-finish <id> <version>                  Mark a verified version reviewed
+  source-relocate <id> <version> <key>          Update location after moving a file
   wiki-index                                    List topics and page freshness
   wiki-publish                                  Read one Wiki page as JSON from stdin
   wiki-unpublish <topic>                        Remove only the published page
@@ -33,6 +39,12 @@ pub fn is_command(arg: &str) -> bool {
             | "stats"
             | "check"
             | "backup"
+            | "source-register"
+            | "source-index"
+            | "source-inspect"
+            | "source-read"
+            | "source-finish"
+            | "source-relocate"
             | "wiki-index"
             | "wiki-publish"
             | "wiki-unpublish"
@@ -57,7 +69,10 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
     let dir = workspace::data_dir(Path::new(dir))?;
     let writable = matches!(
         args,
-        ["record" | "correct" | "wiki-publish"] | ["wiki-unpublish", _] | ["finish-dream", _, _]
+        ["record" | "correct" | "wiki-publish"]
+            | ["wiki-unpublish" | "source-register", _]
+            | ["finish-dream" | "source-finish", _, _]
+            | ["source-relocate", _, _, _]
     );
     let mut db = workspace::open(&dir.join(workspace::DB), writable)?;
     match args {
@@ -67,12 +82,25 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
     }
     if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != store::SCHEMA {
         return Err(
-            "expected schema 3. For older versions, use backup and restore into a new directory"
+            "expected schema 4. For older versions, use backup and restore into a new directory"
                 .into(),
         );
     }
     let value = match args {
         ["stats"] => dreaming::stats(&db)?,
+        ["source-register", key] => sources::register(&mut db, &dir, key, &local_actor(&dir)?)?,
+        ["source-index"] | ["source-index", "--verify"] => {
+            sources::index(&db, &dir, args.len() == 2)?
+        }
+        ["source-inspect", id] => sources::inspect(&db, id)?,
+        ["source-read", id, version] => sources::read(&db, &dir, id, version.parse()?)?,
+        ["source-finish", id, version] => {
+            sources::finish(&mut db, &dir, id, version.parse()?, &local_actor(&dir)?)?
+        }
+        ["source-relocate", id, version, key] => {
+            local_actor(&dir)?;
+            sources::relocate(&mut db, &dir, id, version.parse()?, key)?
+        }
         ["wiki-index"] => wiki::index(&db)?,
         ["wiki-unpublish", topic] => {
             local_actor(&dir)?;

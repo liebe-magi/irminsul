@@ -1,5 +1,6 @@
 mod cli;
 mod skill;
+mod sources;
 #[cfg(test)]
 mod tests;
 mod workspace;
@@ -85,7 +86,7 @@ impl Akasha {
 #[tool_router]
 impl Akasha {
     #[tool(
-        description = "保存を許された一つの主張を出典付きで記録する。日時はRFC3339。再送時は同じrequest_idで同じ入力を送る。"
+        description = "保存を許された一つの主張を出典付きで記録する。単発の発生・観測はfact.occurred_at、状態の開始はvalid_fromにRFC3339で指定する。再送時は同じrequest_idで同じ入力を送る。"
     )]
     async fn memory_record(&self, Parameters(req): Parameters<Record>) -> CallToolResult {
         self.execute(move |db, actor| store::record(db, actor, req))
@@ -93,7 +94,7 @@ impl Akasha {
     }
 
     #[tool(
-        description = "記録・対象・別名・Wikiの部分一致検索。通常はwiki内の未反映記録と要確認事項も読む。atは過去の実態、historyは撤回を含む申告履歴。"
+        description = "記録・対象・別名・Wikiの部分一致検索。未反映記録・確認事項・pending_sourcesも読む。atは指定時点の状態と出来事、historyは撤回を含む申告履歴。"
     )]
     async fn memory_search(&self, Parameters(req): Parameters<Search>) -> CallToolResult {
         self.execute(move |db, _| store::lookup(db, Lookup::Search(req)))
@@ -101,7 +102,7 @@ impl Akasha {
     }
 
     #[tool(
-        description = "UUID・スラッグ・別名から原文と出典を取得する。通常は関連Wikiと未反映の記録も返す。history=trueで訂正経緯を確認する。"
+        description = "UUID・スラッグ・別名から原文と出典を取得する。通常は関連Wikiと未反映の記録も返す。pending_sourcesは新版未確認。history=trueで訂正経緯を確認する。"
     )]
     async fn memory_get(&self, Parameters(req): Parameters<Get>) -> CallToolResult {
         self.execute(move |db, _| store::lookup(db, Lookup::Get(req)))

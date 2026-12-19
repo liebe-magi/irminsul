@@ -26,8 +26,15 @@ pub fn stats(db: &Connection) -> Result<Value, Error> {
         [after],
         |r| r.get(0),
     )?;
+    let pending_sources: i64 = tx.query_row(
+        "SELECT count(*) FROM document_versions v WHERE reviewed_at IS NULL
+         AND version=(SELECT max(version) FROM document_versions WHERE id=v.id)",
+        [],
+        |r| r.get(0),
+    )?;
     Ok(
-        json!({"records":total,"topics":topics,"withdrawn":withdrawn,"last_dream":after,"pending_changes":pending}),
+        json!({"records":total,"topics":topics,"withdrawn":withdrawn,"last_dream":after,
+        "pending_changes":pending,"pending_sources":pending_sources}),
     )
 }
 

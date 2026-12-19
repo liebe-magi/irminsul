@@ -14,11 +14,22 @@ pub enum Evidence {
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct Document {
+    pub id: Uuid,
+    pub version: i64,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Source {
     pub kind: Evidence,
     /// 会話の参照先、資料の版と箇所、実測条件、推論の根拠となった記録IDなど。
     pub reference: String,
     pub reported_by: Option<String>,
+    /// 登録資料の ID と版。該当箇所は reference に書く。
+    // 旧版の再送用ダイジェストを変えない。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document: Option<Document>,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -28,7 +39,9 @@ pub struct Fact {
     pub text: String,
     pub experienced_by: Option<String>,
     pub source: Source,
+    /// 購入や一時点の観測の発生日時。valid_from がなければこの瞬間だけ時点検索に一致する。
     pub occurred_at: Option<DateTime<Utc>>,
+    /// 最終確認日時。時点検索の対象期間を決めない。
     pub confirmed_at: Option<DateTime<Utc>>,
 }
 
@@ -42,7 +55,7 @@ pub struct Record {
     #[serde(default)]
     pub aliases: Vec<String>,
     pub fact: Fact,
-    /// 有効開始が不明なら省略。記録日時では補わない。
+    /// 継続する状態の有効開始。単発の出来事や開始不明の場合は省略する。
     pub valid_from: Option<DateTime<Utc>>,
 }
 
@@ -75,7 +88,7 @@ pub struct Correct {
 #[serde(deny_unknown_fields)]
 pub struct Search {
     pub query: String,
-    /// 現在判明している事実に基づいて、この時点を調べる。
+    /// この時点で有効な状態と、この瞬間の出来事を調べる。
     pub at: Option<DateTime<Utc>>,
     /// 撤回を含む記録履歴。at とは併用不可。
     #[serde(default)]
@@ -87,6 +100,7 @@ pub struct Search {
 pub struct Get {
     /// 記録UUID、対象スラッグ、または別名。別名が曖昧なら全候補を返す。
     pub key: String,
+    /// この時点で有効な状態と、この瞬間の出来事を調べる。
     pub at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub history: bool,

@@ -35,6 +35,63 @@ fn record() -> Value {
 }
 
 #[test]
+fn installed_dreaming_examples_preserve_the_observation_time_on_correction() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "local"], None).unwrap();
+    let dir = root.path().join("tree");
+    let skill =
+        std::fs::read_to_string(dir.join(".agents/skills/irminsul-dreaming/SKILL.md")).unwrap();
+    let mut examples = skill
+        .split("```json")
+        .skip(1)
+        .map(|block| serde_json::from_str::<Value>(block.split_once("```").unwrap().0).unwrap())
+        .filter(|input| input.get("request_id").is_some());
+    let mut owner = examples.next().unwrap();
+    let mut sighting = examples.next().unwrap();
+    let mut correction = examples.next().unwrap();
+
+    // ID だけを試験環境のものに差し替え、資料と記録の版は掲載値で検査する。
+    let note = dir.join("sources/gear.md");
+    let register = |place: &str| {
+        std::fs::write(&note, format!("所有欄：8月1日から所有\n巡回欄：{place}")).unwrap();
+        cli(&dir, &["source-register", "gear.md"], None).unwrap()
+    };
+    let doc = register("西桟橋の作業台");
+    let example_id = owner["fact"]["source"]["document"]["id"].clone();
+    Uuid::parse_str(example_id.as_str().unwrap()).unwrap();
+    for fact in [
+        &mut owner["fact"],
+        &mut sighting["fact"],
+        &mut correction["revision"]["correct"]["replacement"],
+    ] {
+        assert_eq!(fact["source"]["document"]["id"], example_id);
+        fact["source"]["document"]["id"] = doc["id"].clone();
+    }
+    let state = cli(&dir, &["record"], Some(&owner)).unwrap();
+    let event = cli(&dir, &["record"], Some(&sighting)).unwrap();
+    let at = |time: &str| {
+        cli(&dir, &["inspect", "recorder-r36", "--at", time], None).unwrap()["records"].take()
+    };
+    let instant = "2025-09-14T16:25:00+09:00";
+    let later = "2025-09-14T16:25:01+09:00";
+    let before = at(instant);
+    assert_eq!(before[0]["time_match"], "interval");
+    assert_eq!(before[1]["time_match"], "occurrence");
+    assert_eq!(at(later), json!([before[0]]));
+
+    register("東防波堤のベンチに訂正");
+    Uuid::parse_str(correction["id"].as_str().unwrap()).unwrap();
+    correction["id"] = event["id"].clone();
+    let result = cli(&dir, &["correct"], Some(&correction)).unwrap();
+    let after = at(instant);
+    assert_eq!(after.as_array().unwrap().len(), 2);
+    assert_eq!(after[0]["id"], state["id"]);
+    assert_eq!(after[1]["id"], result["new"]["id"]);
+    assert_eq!(after[1]["time_match"], "occurrence");
+    assert_eq!(at(later), json!([after[0]]));
+}
+
+#[test]
 fn local_review_leaves_concurrent_changes_pending_and_round_trips_backup() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("tree");
@@ -117,7 +174,7 @@ fn backup_includes_uncheckpointed_v1_writes_and_upgrades_only_the_copy() {
     cli(root.path(), &["restore", file, "copy", "local"], None).unwrap();
     assert_eq!(cli(root.path(), &["check"], None).unwrap()["schema"], 1);
     let dir = root.path().join("copy");
-    assert_eq!(cli(&dir, &["check"], None).unwrap()["schema"], 3);
+    assert_eq!(cli(&dir, &["check"], None).unwrap()["schema"], 4);
     let changes = cli(&dir, &["changes", "--since-last-dream"], None).unwrap();
     assert_eq!(changes["changes"][0]["id"], saved["id"]);
     assert_eq!(
@@ -273,4 +330,321 @@ fn schema_two_migration_retains_dream_position_and_lists_unpublished_topics() {
         "missing"
     );
     assert_eq!(cli(root.path(), &["check"], None).unwrap()["schema"], 2);
+}
+
+#[test]
+fn document_review_tracks_verified_versions_and_does_not_reimport_claims() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "local"], None).unwrap();
+    let dir = root.path().join("tree");
+    let cmd = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let path = dir.join("sources/機器.md");
+    std::fs::write(&path, "# 機器\n白いカメラ").unwrap();
+    assert_eq!(cmd(&["source-index"])["sources"], json!([]));
+    let register = || cmd(&["source-register", "機器.md"]);
+    let doc = register();
+    let id = doc["id"].as_str().unwrap();
+    assert_eq!(doc["version"], 1);
+    assert_eq!(register()["changed"], false);
+    assert_eq!(cmd(&["stats"])["pending_sources"], 1);
+    assert_eq!(cmd(&["stats"])["pending_changes"], 0);
+    assert_eq!(
+        cmd(&["source-read", id, "1"])["markdown"],
+        "# 機器\n白いカメラ"
+    );
+    let mut payload = record();
+    payload["fact"]["source"]["document"] = json!({"id":id,"version":1});
+    let saved = cli(&dir, &["record"], Some(&payload)).unwrap();
+    cmd(&["source-finish", id, "1"]);
+    assert_eq!(register()["version"], 1);
+    assert_eq!(cmd(&["stats"])["pending_sources"], 0);
+    assert_eq!(cmd(&["stats"])["pending_changes"], 1);
+    std::fs::write(&path, "# 機器\n別のカメラと取り違えた").unwrap();
+    assert_eq!(
+        cmd(&["source-index", "--verify"])["sources"][0]["file"],
+        "changed"
+    );
+    for op in ["source-read", "source-finish"] {
+        assert_eq!(
+            cli(&dir, &[op, id, "1"], None).unwrap_err(),
+            "source_hash_mismatch"
+        );
+    }
+    let updated = register();
+    assert_eq!(updated["id"], id);
+    assert_eq!(updated["version"], 2);
+    assert_ne!(updated["sha256"], doc["sha256"]);
+    assert_eq!(
+        cli(&dir, &["source-finish", id, "1"], None).unwrap_err(),
+        "version_conflict"
+    );
+    assert_eq!(cli(&dir, &["record"], Some(&payload)).unwrap(), saved);
+    payload["request_id"] = json!(Uuid::new_v4());
+    assert_eq!(
+        cli(&dir, &["record"], Some(&payload)).unwrap_err(),
+        "version_conflict"
+    );
+    let mut retract = json!({"request_id":Uuid::new_v4(),"id":saved["id"],"version":1,
+        "reason":"取り違え","revision":{"retract":{"source":payload["fact"]["source"]}}});
+    assert_eq!(
+        cli(&dir, &["correct"], Some(&retract)).unwrap_err(),
+        "version_conflict"
+    );
+    retract["revision"]["retract"]["source"]["document"]["version"] = json!(2);
+    cli(&dir, &["correct"], Some(&retract)).unwrap();
+    payload["fact"]["source"]["document"]["version"] = json!(2);
+    assert_eq!(
+        cli(&dir, &["record"], Some(&payload)).unwrap_err(),
+        "duplicate_claim"
+    );
+    assert_eq!(cmd(&["stats"])["records"], 1);
+    assert_eq!(cmd(&["inspect", "camera-a"])["records"], json!([]));
+    cmd(&["finish-dream", "0", "2"]);
+    assert_eq!(cmd(&["stats"])["pending_sources"], 1);
+    cmd(&["source-finish", id, "2"]);
+    let info = cmd(&["source-inspect", id]);
+    assert_eq!(info["links"].as_array().unwrap().len(), 2);
+    assert_eq!(info["links"][0]["memory_id"], saved["id"]);
+    assert_eq!(info["links"][1]["document_version"], 2);
+    assert_eq!(info["versions"][0]["reviewed_by"], "local");
+
+    let backup = cmd(&["backup"]);
+    cli(
+        root.path(),
+        &[
+            "restore",
+            backup["backup"].as_str().unwrap(),
+            "copy",
+            "local",
+        ],
+        None,
+    )
+    .unwrap();
+    let copy = root.path().join("copy");
+    assert_eq!(cli(&copy, &["source-inspect", id], None).unwrap(), info);
+    assert_eq!(
+        cli(&copy, &["source-index", "--verify"], None).unwrap()["sources"][0]["file"],
+        "unavailable"
+    );
+    assert!(cli(&copy, &["source-read", id, "2"], None).is_err());
+    let new_path = copy.join("sources/archive");
+    std::fs::create_dir(&new_path).unwrap();
+    std::fs::write(new_path.join("note.md"), "別の資料").unwrap();
+    let relocate = ["source-relocate", id, "2", "archive/note.md"];
+    assert_eq!(
+        cli(&copy, &relocate, None).unwrap_err(),
+        "source_hash_mismatch"
+    );
+    std::fs::copy(path, new_path.join("note.md")).unwrap();
+    cli(&copy, &relocate, None).unwrap();
+    assert_eq!(
+        cli(&copy, &["source-read", id, "2"], None).unwrap()["sha256"],
+        updated["sha256"]
+    );
+    assert_eq!(
+        cli(&copy, &["source-inspect", id], None).unwrap()["links"],
+        info["links"]
+    );
+}
+
+#[test]
+fn only_explicit_local_files_can_be_registered_and_only_markdown_is_read() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "local"], None).unwrap();
+    let dir = root.path().join("tree");
+    let sources = dir.join("sources");
+    std::fs::write(dir.join("private.md"), "範囲外").unwrap();
+    std::os::unix::fs::symlink("../private.md", sources.join("link.md")).unwrap();
+    std::os::unix::fs::symlink("..", sources.join("outside")).unwrap();
+    for key in [
+        "/etc/hosts",
+        "../private.md",
+        "link.md",
+        "outside/private.md",
+        ".",
+        "",
+    ] {
+        assert!(cli(&dir, &["source-register", key], None).is_err(), "{key}");
+    }
+    std::fs::write(sources.join("sample.pdf"), [0, 1, 2, 255]).unwrap();
+    let doc = cli(&dir, &["source-register", "sample.pdf"], None).unwrap();
+    assert!(
+        cli(
+            &dir,
+            &["source-read", doc["id"].as_str().unwrap(), "1"],
+            None
+        )
+        .is_err()
+    );
+    assert_eq!(
+        cli(&dir, &["source-index"], None).unwrap()["sources"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn schema_three_restore_preserves_wiki_and_receipts() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = Connection::open(root.path().join("irminsul.sqlite3")).unwrap();
+    for schema in [
+        include_str!("../src/schema.sql"),
+        include_str!("../src/dreaming.sql"),
+        include_str!("../src/wiki.sql"),
+    ] {
+        db.execute_batch(schema).unwrap();
+    }
+    let payload = record();
+    let saved = store::record(
+        &mut db,
+        "a",
+        serde_json::from_value(payload.clone()).unwrap(),
+    )
+    .unwrap();
+    let page = json!({"topic":"camera-a","markdown":"旅の記録","sources":[{"id":saved["id"],"version":1}]});
+    irminsul::wiki::publish(&mut db, "a", serde_json::from_value(page).unwrap()).unwrap();
+    let snapshot = cli(root.path(), &["backup"], None).unwrap();
+    cli(
+        root.path(),
+        &["restore", snapshot["backup"].as_str().unwrap(), "copy", "a"],
+        None,
+    )
+    .unwrap();
+    let copy = root.path().join("copy");
+    assert_eq!(cli(&copy, &["check"], None).unwrap()["schema"], 4);
+    assert_eq!(cli(&copy, &["record"], Some(&payload)).unwrap(), saved);
+    assert_eq!(
+        cli(&copy, &["search", "旅"], None).unwrap()["wiki"][0]["markdown"],
+        "旅の記録"
+    );
+    assert_eq!(cli(root.path(), &["check"], None).unwrap()["schema"], 3);
+}
+
+#[test]
+fn point_observations_match_only_their_instant_while_states_span_time() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "local"], None).unwrap();
+    let dir = root.path().join("tree");
+    let cmd = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let file = dir.join("sources/inventory.md");
+    std::fs::write(&file, "北棟の棚で2回確認").unwrap();
+    let doc = cmd(&["source-register", "inventory.md"]);
+    let mut event = record();
+    event["valid_from"] = Value::Null;
+    event["fact"]["text"] = json!("北棟の棚で確認");
+    event["fact"]["source"]["document"] = json!({"id":doc["id"],"version":1});
+    event["fact"]["occurred_at"] = json!("2025-05-03T12:00:00.123456789+09:00");
+    let first = cli(&dir, &["record"], Some(&event)).unwrap();
+    event["request_id"] = json!(Uuid::new_v4());
+    event["fact"]["occurred_at"] = json!("2025-05-03T12:01:00+09:00");
+    let second = cli(&dir, &["record"], Some(&event)).unwrap();
+    event["request_id"] = json!(Uuid::new_v4());
+    assert_eq!(
+        cli(&dir, &["record"], Some(&event)).unwrap_err(),
+        "duplicate_claim"
+    );
+
+    let mut state = record();
+    state["fact"]["text"] = json!("所有中");
+    let owner = cli(&dir, &["record"], Some(&state)).unwrap();
+    let mut unknown = record();
+    unknown["valid_from"] = Value::Null;
+    unknown["fact"]["confirmed_at"] = event["fact"]["occurred_at"].clone();
+    cli(&dir, &["record"], Some(&unknown)).unwrap();
+    let at = |time: &str| cmd(&["inspect", "前のカメラ", "--at", time])["records"].take();
+    let hits = at("2025-05-03T03:00:00.123456789Z");
+    assert_eq!(hits.as_array().unwrap().len(), 2);
+    assert_eq!(hits[0]["id"], first["id"]);
+    assert_eq!(hits[0]["time_match"], "occurrence");
+    assert_eq!(hits[1]["time_match"], "interval");
+    for instant in [
+        "2025-05-03T03:00:00.123456788Z",
+        "2025-05-03T03:00:00.123456790Z",
+    ] {
+        let hits = at(instant);
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert_eq!(hits[0]["id"], owner["id"]);
+    }
+    let instant = "2025-05-03T03:01:00.000Z";
+    let hits = at(instant);
+    assert_eq!(hits.as_array().unwrap().len(), 2);
+    assert_eq!(hits[0]["id"], second["id"]);
+    let retract = json!({"request_id":Uuid::new_v4(),"id":second["id"],"version":1,
+        "reason":"取り違え","revision":{"retract":{"source":{"kind":"statement","reference":"本人"}}}});
+    cli(&dir, &["correct"], Some(&retract)).unwrap();
+    assert_eq!(
+        cmd(&["search", "北棟", "--at", instant])["records"],
+        json!([])
+    );
+    assert_eq!(
+        cmd(&["search", "北棟", "--history"])["records"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn pending_editions_follow_wiki_citations_across_topics_until_review() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "local"], None).unwrap();
+    let dir = root.path().join("tree");
+    let cmd = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let file = dir.join("sources/gear.md");
+    std::fs::write(&file, "白いカメラ").unwrap();
+    let register = || cmd(&["source-register", "gear.md"]);
+    let doc = register();
+    let id = doc["id"].as_str().unwrap();
+    let mut item = record();
+    item["fact"]["source"]["document"] = json!({"id":id,"version":1});
+    let camera = cli(&dir, &["record"], Some(&item)).unwrap();
+    let mut trip = record();
+    trip["topic"] = json!("trip");
+    trip["aliases"] = json!([]);
+    trip["fact"]["text"] = json!("旅行に持参");
+    let trip = cli(&dir, &["record"], Some(&trip)).unwrap();
+    let page = json!({"topic":"trip","markdown":"# 旅の道具\n白い機材",
+        "sources":[{"id":camera["id"],"version":1},{"id":trip["id"],"version":1}]});
+    cli(&dir, &["wiki-publish"], Some(&page)).unwrap();
+    cmd(&["source-finish", id, "1"]);
+    let original = cmd(&["search", "旅の道具"]);
+    let index = cmd(&["wiki-index"]);
+    assert_eq!(original["wiki"][0]["state"], "current");
+    std::fs::write(&file, "白いカメラ。備考追記").unwrap();
+    register();
+    let pending = json!([{"id":id,"cited_version":1,"latest_version":2}]);
+    let wiki_only = cmd(&["search", "旅の道具"]);
+    assert_eq!(wiki_only["records"], json!([]));
+    assert_eq!(wiki_only["wiki"][0]["state"], "pending_review");
+    assert_eq!(wiki_only["wiki"][0]["pending_sources"], pending);
+    assert_eq!(wiki_only["wiki"][0]["markdown"], page["markdown"]);
+    assert_eq!(cmd(&["wiki-index"])["pages"][1]["state"], "pending_review");
+    assert_eq!(
+        cmd(&["inspect", "camera-a"])["records"][0]["pending_sources"],
+        pending
+    );
+    assert!(
+        cmd(&["inspect", "trip"])["records"][0]
+            .get("pending_sources")
+            .is_none()
+    );
+    std::fs::write(&file, "白いカメラ。再追記").unwrap();
+    register();
+    assert!(cli(&dir, &["source-finish", id, "2"], None).is_err());
+    assert_eq!(
+        cmd(&["inspect", "trip"])["wiki"][0]["pending_sources"][0]["latest_version"],
+        3
+    );
+    cmd(&["source-finish", id, "3"]);
+    assert_eq!(cmd(&["search", "旅の道具"]), original);
+    assert_eq!(cmd(&["wiki-index"]), index);
+    let reviewed = cmd(&["inspect", "camera-a"]);
+    assert!(reviewed["records"][0].get("pending_sources").is_none());
+    assert_eq!(
+        reviewed["records"][0]["fact"]["source"]["document"]["version"],
+        1
+    );
 }

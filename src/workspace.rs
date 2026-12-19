@@ -46,7 +46,8 @@ fn verify(db: &Connection) -> Result<i64, SetupError> {
         [],
         |r| r.get(0),
     )?;
-    if !matches!((version, triggers), (1, 1) | (2 | 3, 3)) {
+    let expected_triggers = if version == 1 { 1 } else { 3 };
+    if triggers != expected_triggers {
         return Err(store::Error::Schema.into());
     }
     if version >= 2 {
@@ -65,6 +66,20 @@ fn verify(db: &Connection) -> Result<i64, SetupError> {
         )?;
         if count != 2 {
             return Err(store::Error::Schema.into());
+        }
+    }
+    if version >= 4 {
+        db.prepare("SELECT id, storage, key FROM documents LIMIT 0")?;
+        db.prepare("SELECT id, version, sha256, registered_at, registered_by, reviewed_at, reviewed_by FROM document_versions LIMIT 0")?;
+        db.prepare("SELECT document_id, document_version, memory_id FROM document_links LIMIT 0")?;
+        if db
+            .prepare(
+                "SELECT 1 FROM document_links l LEFT JOIN document_versions v
+            ON v.id=l.document_id AND v.version=l.document_version WHERE v.id IS NULL",
+            )?
+            .exists([])?
+        {
+            return Err("broken document reference".into());
         }
     }
     let result: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;

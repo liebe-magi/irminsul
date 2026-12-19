@@ -4,7 +4,7 @@ Irminsul（世界樹）は、一人の利用者が複数のAIエージェント�
 
 たとえば「前のカメラを手放したのはいつ？」「買い直すなら何に注意する？」には、それぞれ売却記録と当時の判断が必要です。記録に理由がなければ、エージェントは理由を推測で補わず、分かる範囲を答えます。
 
-**v0.3.0 開発版** は Rust と SQLite で動くローカルの MCP サーバーと CLI です。日常の記憶を MCP で共有し、データディレクトリでエージェントが記憶を整理する Dreaming を試せます。検証には架空のデータを使います。実データの投入、リモート公開、自動取り込みはまだ対象外です。
+**v0.4.0 開発版** は Rust と SQLite で動くローカルの MCP サーバーと CLI です。日常の記憶を MCP で共有し、Dreaming で既存の Markdown を資料の版と出典を保ちながら記憶に移行できます。検証には架空のデータを使います。実データの投入、リモート公開、自動取り込みはまだ対象外です。
 
 ## 開発と検証
 
@@ -43,6 +43,48 @@ irminsul inspect camera-a --history
 - `record` と `correct` は MCP と同じ JSON 引数を標準入力から読みます。正本の変更には CLI を使い、直接の SQL 操作は読み取りに限ります。
 - 確認を終えたら、最初に取得した `after` と `through` を `irminsul finish-dream <after> <through>` に渡します。詳しくは[差分管理と完了手順](docs/runtime.md#ローカル-cli-と手動-dreaming)を参照してください。
 
+### Markdown から一つの記憶を移す
+
+ファイルの保管先は世界樹から分離しています。資料の登録は任意です。以下は上の試験環境で、架空のノートの一節を読んで採用するまでの例です。fish と `jq` を使います。
+
+```fish
+printf '%s\n' '# 三脚' '三脚は旅行用に購入した。' > sources/tripod.md
+irminsul backup
+set doc (irminsul source-register tripod.md)
+set id (echo "$doc" | jq -r .id)
+set doc_version (echo "$doc" | jq -r .version)
+irminsul source-index --verify
+irminsul source-read "$id" "$doc_version"
+irminsul source-inspect "$id"
+irminsul inspect tripod --history
+```
+
+原文と履歴を照合し、この例では購入目的を一件だけ登録します。末尾の確認後に資料の整理を完了します。
+
+```fish
+jq -n --arg request (uuidgen) --argjson doc "$doc" \
+  '{request_id:$request,topic:"tripod",fact:{text:"三脚の購入目的は旅行",source:{kind:"document",reference:"三脚の節・2行目",document:($doc | {id,version})}}}' | irminsul record
+irminsul inspect tripod
+irminsul source-inspect "$id"
+irminsul source-finish "$id" "$doc_version"
+irminsul stats
+```
+
+実際の整理は Dreaming 担当者に依頼できます。資料の登録だけでは記憶や Wiki は増えません。`source-finish` 後も新しい記憶は `changes --since-last-dream` に残ります。資料の再登録、移動、原本不在時の扱いは[資料の版と確認状況](docs/runtime.md#資料の版と確認状況)を参照してください。
+
+### その瞬間の観測と継続する状態
+
+「正午に北棟で確認」はその瞬間の観測です。「4月から所有中」のように続く状態には `valid_from` を指定します。次の例では、正午の検索は両方に一致し、1秒後の検索には所有の記録だけが残ります。
+
+```fish
+printf '%s\n' '{"request_id":"f3ce444a-8222-4632-9c72-72897ef619c9","topic":"k72","fact":{"text":"双眼鏡を北棟で確認","occurred_at":"2025-05-03T12:00:00+09:00","source":{"kind":"observation","reference":"架空の点検1"}}}' | irminsul record
+printf '%s\n' '{"request_id":"d193ab70-449e-4bf7-804e-1f91380f76af","topic":"k72","valid_from":"2025-04-12T14:00:00+09:00","fact":{"text":"双眼鏡を所有中","source":{"kind":"statement","reference":"架空の会話2"}}}' | irminsul record
+irminsul inspect k72 --at 2025-05-03T12:00:00+09:00
+irminsul inspect k72 --at 2025-05-03T12:00:01+09:00
+```
+
+`time_match` が `occurrence` ならその瞬間の出来事、`interval` なら有効期間内の状態です。過去に北棟で確認したことから現在の所在は判断できません。
+
 ### Wiki を登録して検索する
 
 上で作った試験環境で、原記録に基づく説明を登録します。ここでは fish と `jq` を使います。作業用の Markdown は自動で共有されません。`wiki-publish` が明示的に受け取った本文・根拠・確認事項を、同じ世界樹のすべての接続元に配信します。
@@ -57,12 +99,13 @@ irminsul search 旅行機材
 「旅行機材」は Wiki だけにある語です。検索結果の `records` が空でも、`wiki` から説明と根拠を取得できます。実際の登録時は説明に使った記録の ID と版だけを列挙し、未解決の点を `questions` に含めます。同じトピックを再登録するとページ全体が置き換わります。
 
 - 記録を追加すると、次の Dreaming まで Wiki と未反映の現行記録（`unreflected`）を合わせて読めます。
+- 引用元の資料に新版が登録され、まだ照合が済んでいない間は、記録と Wiki の `pending_sources` に引用版と最新登録版が表示されます。Wiki は `pending_review` になります。新版を確認するまでは、旧版に基づく説明だと明示します。
 - 引用した記録が訂正・撤回されたり、有効期間が終了したりすると、古い説明は検索から外れます。再整理には [Wiki の状態と確認手順](docs/runtime.md#wiki-と未反映の記憶)を使います。
 - MCP の `memory_search` と `memory_get` でも同じ情報を取得できます。時点指定・履歴の照会には現在の Wiki を含めません。
 
 ### バックアップと旧版からの移行
 
-**新版の MCP で起動すると DB は自動的にスキーマ 3 へ更新され、旧版では開けなくなります。** 旧環境を残して試すには、先に新版 CLI でバックアップを取り、新しい場所へ復元します。次の例は上の作業ディレクトリで `jq` を使います。
+**新版の MCP で起動すると DB は自動的にスキーマ 4 へ更新され、旧版では開けなくなります。** 旧環境を残して試すには、先に新版 CLI でバックアップを取り、新しい場所へ復元します。次の例は上の作業ディレクトリで `jq` を使います。
 
 ```fish
 set snapshot (irminsul backup | jq -r .backup)
@@ -70,7 +113,7 @@ irminsul restore "$snapshot" "$work/restored" (hostname)
 irminsul --dir "$work/restored" check
 ```
 
-バックアップは登録版の Wiki と確認事項を含む SQLite DB が対象です。原資料、作業用 Markdown、整理報告、保留ファイル、接続設定は別途保管してください。復元先には新しい stdio 設定と最新の作業指示・Skill が作られます。
+バックアップは登録版の Wiki、資料の参照先・版・確認状況を含む SQLite DB が対象です。原本の各版、作業用 Markdown、整理報告、保留ファイル、接続設定は別途保管してください。復元先には新しい stdio 設定と最新の作業指示・Skill が作られます。原本を復元したら `source-index --verify` で照合できます。
 
 旧版の作業ファイルは自動では登録されません。復元先へ必要なものを移し、`wiki-index` で未登録のトピックを確認して、根拠を照合してから登録します。既存ディレクトリで DB だけを更新する場合は、作業指示と Dreaming 用 Skill も差分を確認して更新してください。
 

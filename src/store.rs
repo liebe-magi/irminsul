@@ -17,6 +17,8 @@ pub enum Error {
     Conflict,
     #[error("request_id_reused")]
     Reused,
+    #[error("duplicate_claim")]
+    Duplicate,
     #[error("storage_error")]
     Storage(#[from] rusqlite::Error),
     #[error("invalid_data")]
@@ -26,7 +28,7 @@ pub enum Error {
 }
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
-pub const SCHEMA: i64 = 3;
+pub const SCHEMA: i64 = 4;
 
 pub fn migrate(db: &mut Connection) -> Result<()> {
     db.execute_batch("PRAGMA foreign_keys = ON;")?;
@@ -43,6 +45,9 @@ pub fn migrate(db: &mut Connection) -> Result<()> {
     }
     if version < 3 {
         tx.execute_batch(include_str!("wiki.sql"))?;
+    }
+    if version < 4 {
+        tx.execute_batch(include_str!("sources.sql"))?;
     }
     tx.commit()?;
     Ok(())
@@ -96,6 +101,21 @@ fn write(
     Ok(response)
 }
 
+fn validate_source(db: &Connection, source: &Source) -> Result<()> {
+    check(&source.reference)?;
+    if let Some(doc) = &source.document {
+        let current: Option<i64> = db.query_row(
+            "SELECT max(version) FROM document_versions WHERE id=?1",
+            [doc.id.to_string()],
+            |row| row.get(0),
+        )?;
+        if current.ok_or(Error::Missing)? != doc.version {
+            return Err(Error::Conflict);
+        }
+    }
+    Ok(())
+}
+
 struct Entry<'a> {
     topic: &'a str,
     fact: &'a Fact,
@@ -108,7 +128,6 @@ struct Entry<'a> {
 impl Entry<'_> {
     fn insert(&self, db: &Connection, actor: &str, now: &str) -> Result<Value> {
         check(&self.fact.text)?;
-        check(&self.fact.source.reference)?;
         let id = Uuid::new_v4().to_string();
         db.execute(
             "INSERT INTO memories(id, topic, fact, searchable, valid_from, valid_until,
@@ -148,6 +167,27 @@ pub fn record(db: &mut Connection, actor: &str, req: Record) -> Result<Value> {
     write(db, actor, req.request_id, &req, |tx| {
         let topic = normalize(&req.topic);
         check(&topic)?;
+        validate_source(tx, &req.fact.source)?;
+        // 別の実行で同じ主張を再抽出しても、撤回済みの記憶まで復活させない。
+        if let Some(doc) = &req.fact.source.document
+            && tx
+                .prepare(
+                    "SELECT 1 FROM memories WHERE topic=?1 AND searchable=?2
+                 AND json_extract(fact,'$.source.document.id')=?3
+                 AND json_extract(fact,'$.source.reference')=?4 AND valid_from IS ?5
+                 AND (?5 IS NOT NULL OR json_extract(fact,'$.occurred_at') IS ?6)",
+                )?
+                .exists(params![
+                    topic,
+                    normalize(&req.fact.text),
+                    doc.id.to_string(),
+                    req.fact.source.reference,
+                    req.valid_from.map(timestamp),
+                    req.fact.occurred_at.map(fact_time)
+                ])?
+        {
+            return Err(Error::Duplicate);
+        }
         if Uuid::parse_str(&topic).is_ok() {
             return Err(Error::Invalid);
         }
@@ -217,7 +257,7 @@ pub fn correct(db: &mut Connection, actor: &str, req: Correct) -> Result<Value> 
             }
             Revision::Retract { source } => ("retract", source, None),
         };
-        check(&source.reference)?;
+        validate_source(tx, source)?;
         let revision = json!({"kind":kind,"reason":req.reason,"source":source,"by":actor,"at":now});
         let withdrawn = !matches!(req.revision, Revision::Change { .. });
         tx.execute(
@@ -246,6 +286,11 @@ pub fn correct(db: &mut Connection, actor: &str, req: Correct) -> Result<Value> 
 pub enum Lookup {
     Search(Search),
     Get(Get),
+}
+
+// fact は chrono の JSON 表現で保存され、小数秒の桁数が固定の期間列とは異なる。
+fn fact_time(time: DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
 pub fn lookup(db: &Connection, lookup: Lookup) -> Result<Value> {
@@ -284,13 +329,23 @@ pub fn lookup(db: &Connection, lookup: Lookup) -> Result<Value> {
         "SELECT id,topic,fact,valid_from,valid_until,recorded_at,recorded_by,version,
                 withdrawn,previous_id,revisions FROM memories
          WHERE ({predicate}) AND (?3 OR (
-            NOT withdrawn AND (valid_from <= ?4 OR (valid_from IS NULL AND NOT ?5))
+            NOT withdrawn AND (valid_from <= ?4 OR (valid_from IS NULL AND
+                (?5 IS NULL OR json_extract(fact,'$.occurred_at')=?5)))
             AND (valid_until IS NULL OR ?4 < valid_until)))
          ORDER BY recorded_at, rowid"
     );
     let mut stmt = tx.prepare(&sql)?;
-    let rows = stmt.query(params![needle, key, history, when, at.is_some()])?;
-    let records = read_records(rows, &when, history)?;
+    let rows = stmt.query(params![needle, key, history, when, at.map(fact_time)])?;
+    let mut records = read_records(&tx, rows, &when, history)?;
+    if at.is_some() {
+        for record in &mut records {
+            record["time_match"] = json!(if record["valid_from"].is_null() {
+                "occurrence"
+            } else {
+                "interval"
+            });
+        }
+    }
     if history || at.is_some() {
         return Ok(json!({"records":records}));
     }
@@ -298,7 +353,32 @@ pub fn lookup(db: &Connection, lookup: Lookup) -> Result<Value> {
     Ok(json!({"records":records,"wiki":wiki}))
 }
 
+// 未確認の最新版が引用版より新しい間だけ、回答に必要な版情報を示す。
+// 原本のパスや本文は参照せず、確認後も引用時の版を維持する。
+pub(crate) fn pending_sources(
+    db: &Connection,
+    memory_id: Option<&str>,
+    wiki_topic: Option<&str>,
+) -> Result<Vec<Value>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT DISTINCT v.id, json_extract(m.fact,'$.source.document.version'), v.version
+         FROM memories m JOIN document_versions v ON v.id=json_extract(m.fact,'$.source.document.id')
+         WHERE m.id IN (SELECT ?1 UNION ALL SELECT memory_id FROM wiki_sources WHERE topic=?2)
+           AND v.reviewed_at IS NULL AND v.version > json_extract(m.fact,'$.source.document.version')
+           AND v.version=(SELECT max(version) FROM document_versions WHERE id=v.id)
+         ORDER BY 1,2"
+    )?;
+    let mut rows = stmt.query(params![memory_id, wiki_topic])?;
+    let mut updates = Vec::new();
+    while let Some(row) = rows.next()? {
+        updates.push(json!({"id":row.get::<_,String>(0)?,
+            "cited_version":row.get::<_,i64>(1)?, "latest_version":row.get::<_,i64>(2)?}));
+    }
+    Ok(updates)
+}
+
 pub(crate) fn read_records(
+    db: &Connection,
     mut rows: rusqlite::Rows<'_>,
     when: &str,
     history: bool,
@@ -308,14 +388,21 @@ pub(crate) fn read_records(
         let start = r.get::<_, Option<String>>(3)?;
         let end = r.get::<_, Option<String>>(4)?;
         let status = status(r.get(8)?, end.as_deref(), start.as_deref(), when);
+        let id: String = r.get(0)?;
         let mut record = json!({
-            "id":r.get::<_,String>(0)?, "topic":r.get::<_,String>(1)?,
+            "id":id, "topic":r.get::<_,String>(1)?,
             "fact":serde_json::from_str::<Value>(&r.get::<_,String>(2)?)?,
             "valid_from":start,"valid_until":end,
             "recorded_at":r.get::<_,String>(5)?, "recorded_by":r.get::<_,String>(6)?,
             "version":r.get::<_,i64>(7)?, "status":status,
             "previous_id":r.get::<_,Option<String>>(9)?
         });
+        if record["fact"]["source"]["document"].is_object() {
+            let updates = pending_sources(db, Some(&id), None)?;
+            if !updates.is_empty() {
+                record["pending_sources"] = json!(updates);
+            }
+        }
         if history {
             record["revisions"] = serde_json::from_str(&r.get::<_, String>(10)?)?;
         }

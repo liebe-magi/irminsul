@@ -1,5 +1,5 @@
 //! Dreaming が確認したページと、現在の根拠との差分を同じスナップショットで読む。
-use crate::store::{Error, Result, check, normalize, read_records, timestamp};
+use crate::store::{Error, Result, check, normalize, pending_sources, read_records, timestamp};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
@@ -95,7 +95,16 @@ fn unreflected(db: &Connection, topic: &str, now: &str, stale: bool) -> Result<V
          AND (?3 OR NOT EXISTS (SELECT 1 FROM wiki_sources s WHERE s.topic=?1 AND s.memory_id=m.id))
          ORDER BY recorded_at, rowid",
     )?;
-    read_records(stmt.query(params![topic, now, stale])?, now, false)
+    read_records(db, stmt.query(params![topic, now, stale])?, now, false)
+}
+
+fn mark_pending_sources(db: &Connection, topic: &str, page: &mut Value) -> Result<()> {
+    let updates = pending_sources(db, None, Some(topic))?;
+    if !updates.is_empty() {
+        page["state"] = json!("pending_review");
+        page["pending_sources"] = json!(updates);
+    }
+    Ok(())
 }
 
 pub fn index(db: &Connection) -> Result<Value> {
@@ -128,7 +137,11 @@ pub fn index(db: &Connection) -> Result<Value> {
             .as_deref()
             .filter(|_| !stale)
             .and_then(|s| s.trim_end().strip_prefix("# "));
-        pages.push(json!({"topic":topic,"title":title,"state":state}));
+        let mut page = json!({"topic":topic,"title":title,"state":state});
+        if !stale && heading.is_some() {
+            mark_pending_sources(db, &topic, &mut page)?;
+        }
+        pages.push(page);
     }
     Ok(json!({"pages":pages}))
 }
@@ -205,6 +218,7 @@ pub(crate) fn lookup(
         if stale {
             page["invalidated"] = json!(invalid);
         } else {
+            mark_pending_sources(db, &topic, &mut page)?;
             page["sources"] = json!(sources);
             page["markdown"] = json!(row.get::<_, String>(1)?);
             page["questions"] = serde_json::from_str(&row.get::<_, String>(2)?)?;

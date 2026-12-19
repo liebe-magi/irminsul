@@ -328,3 +328,101 @@ fn mcp_combines_wiki_questions_and_new_records_until_a_citation_is_retracted() {
     }
     client.close();
 }
+
+#[test]
+fn mcp_validates_document_versions_without_publishing_files() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("tree");
+    let run = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_irminsul"))
+            .current_dir(root.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    run(&["init", "tree", "local"]);
+    let mut client = Client::start(&dir);
+    let path = dir.join("sources/private-note.md");
+    std::fs::write(&path, "# 色\n白\n# 未採用部分\n星印").unwrap();
+    let register = || run(&["--dir", "tree", "source-register", "private-note.md"]);
+    let doc = register();
+    let mut seq = 1;
+    let mut call = |name: &str, arguments: Value| {
+        seq += 1;
+        client.request(
+            seq,
+            "tools/call",
+            json!({"name":name,"arguments":arguments}),
+        )["structuredContent"]
+            .take()
+    };
+    let record = |id: &Value, version: i64| {
+        json!({"request_id":uuid::Uuid::new_v4(),"topic":"test-camera",
+        "fact":{"text":"カメラは白","occurred_at":"2025-05-03T12:00:00+09:00",
+            "source":{"kind":"document","reference":"色の節","document":{"id":id,"version":version}}}})
+    };
+    assert_eq!(
+        call("memory_record", record(&json!(uuid::Uuid::new_v4()), 1))["error"],
+        "not_found"
+    );
+    let saved = call("memory_record", record(&doc["id"], 1));
+    assert_eq!(saved["status"], "current");
+    let before = call("memory_get", json!({"key":saved["id"]}));
+    assert!(before["records"][0].get("pending_sources").is_none());
+    assert_eq!(
+        before["records"][0]["fact"]["source"]["document"],
+        json!({"id":doc["id"],"version":1})
+    );
+    for hidden in ["private-note.md", "星印", doc["sha256"].as_str().unwrap()] {
+        assert!(!before.to_string().contains(hidden));
+    }
+    assert_eq!(
+        call("memory_search", json!({"query":"星印"})),
+        json!({"records":[],"wiki":[]})
+    );
+    std::fs::write(&path, "# 色\n白は誤記で銀色").unwrap();
+    register();
+    let at = "2025-05-03T03:00:00Z";
+    let pending = call("memory_search", json!({"query":"カメラ","at":at}));
+    assert_eq!(pending["records"][0]["time_match"], "occurrence");
+    assert_eq!(
+        pending["records"][0]["pending_sources"],
+        json!([{"id":doc["id"],"cited_version":1,"latest_version":2}])
+    );
+    for hidden in ["private-note.md", "銀色", doc["sha256"].as_str().unwrap()] {
+        assert!(!pending.to_string().contains(hidden));
+    }
+    assert_eq!(
+        call("memory_record", record(&doc["id"], 1))["error"],
+        "version_conflict"
+    );
+    let mut replacement = record(&doc["id"], 2)["fact"].take();
+    replacement["text"] = json!("カメラは銀色");
+    let corrected = call(
+        "memory_correct",
+        json!({"request_id":uuid::Uuid::new_v4(),"id":saved["id"],
+        "version":1,"revision":{"correct":{"replacement":replacement}},"reason":"ノートの誤記"}),
+    );
+    assert_eq!(corrected["old"]["status"], "withdrawn");
+    let actual = call("memory_get", json!({"key":"test-camera","at":at}));
+    assert_eq!(actual["records"].as_array().unwrap().len(), 1);
+    assert_eq!(actual["records"][0]["fact"]["text"], "カメラは銀色");
+    assert!(actual["records"][0].get("pending_sources").is_none());
+    assert_eq!(
+        call(
+            "memory_get",
+            json!({"key":"test-camera","at":"2025-05-03T03:00:01Z"})
+        )["records"],
+        json!([])
+    );
+    let history = call("memory_get", json!({"key":saved["id"],"history":true}));
+    for (i, version) in [1, 2].into_iter().enumerate() {
+        assert_eq!(
+            history["records"][i]["fact"]["source"]["document"]["version"],
+            version
+        );
+    }
+    client.close();
+}
