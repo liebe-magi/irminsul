@@ -658,3 +658,119 @@ fn insecure_config_permissions_and_non_loopback_listen_are_rejected() {
             .contains("loopback")
     );
 }
+
+#[test]
+fn mcp_memory_correct_returns_distinct_lifecycle_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    write_private(&dir.path().join("stdio.json"), r#"{"name":"local"}"#);
+    let mut client = Client::start(dir.path());
+    let mut seq = 1;
+    let mut call_raw = |name: &str, arguments: Value| {
+        seq += 1;
+        client.request(
+            seq,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        )
+    };
+
+    let created = call_raw(
+        "memory_record",
+        json!({
+            "request_id": uuid::Uuid::new_v4(),
+            "topic": "lifecycle-mcp",
+            "fact": {"text": "初期値", "source": {"kind": "statement", "reference": "m0"}}
+        }),
+    );
+    assert_eq!(created["isError"], false);
+    let id = created["structuredContent"]["id"].clone();
+
+    // 現行記録への restore -> not_withdrawn
+    let res_not_withdrawn = call_raw(
+        "memory_correct",
+        json!({
+            "request_id": uuid::Uuid::new_v4(),
+            "id": id,
+            "version": 1,
+            "reason": "現行へのrestore",
+            "revision": {"restore": {"source": {"kind": "statement", "reference": "m1"}}}
+        }),
+    );
+    assert_eq!(res_not_withdrawn["isError"], true);
+    assert_eq!(
+        res_not_withdrawn["structuredContent"]["error"],
+        "not_withdrawn"
+    );
+
+    // 撤回 → 最新 version での再撤回 -> already_withdrawn
+    let retracted = call_raw(
+        "memory_correct",
+        json!({
+            "request_id": uuid::Uuid::new_v4(),
+            "id": id,
+            "version": 1,
+            "reason": "撤回",
+            "revision": {"retract": {"source": {"kind": "statement", "reference": "m2"}}}
+        }),
+    );
+    assert_eq!(retracted["isError"], false);
+    let res_already_withdrawn = call_raw(
+        "memory_correct",
+        json!({
+            "request_id": uuid::Uuid::new_v4(),
+            "id": id,
+            "version": 2,
+            "reason": "二重撤回",
+            "revision": {"retract": {"source": {"kind": "statement", "reference": "m3"}}}
+        }),
+    );
+    assert_eq!(res_already_withdrawn["isError"], true);
+    assert_eq!(
+        res_already_withdrawn["structuredContent"]["error"],
+        "already_withdrawn"
+    );
+
+    // 復帰 → correct で後続作成 → 旧記録への restore -> has_successor
+    let restored = call_raw(
+        "memory_correct",
+        json!({
+            "request_id": uuid::Uuid::new_v4(),
+            "id": id,
+            "version": 2,
+            "reason": "復帰",
+            "revision": {"restore": {"source": {"kind": "statement", "reference": "m4"}}}
+        }),
+    );
+    assert_eq!(restored["isError"], false);
+    let replaced = call_raw(
+        "memory_correct",
+        json!({
+            "request_id": uuid::Uuid::new_v4(),
+            "id": id,
+            "version": 3,
+            "reason": "訂正",
+            "revision": {"correct": {"replacement": {
+                "text": "訂正後",
+                "source": {"kind": "statement", "reference": "m5"}
+            }}}
+        }),
+    );
+    assert_eq!(replaced["isError"], false);
+    let res_has_successor = call_raw(
+        "memory_correct",
+        json!({
+            "request_id": uuid::Uuid::new_v4(),
+            "id": id,
+            "version": 4,
+            "reason": "後続ありのrestore",
+            "revision": {"restore": {"source": {"kind": "statement", "reference": "m6"}}}
+        }),
+    );
+    assert_eq!(res_has_successor["isError"], true);
+    assert_eq!(
+        res_has_successor["structuredContent"]["error"],
+        "has_successor"
+    );
+
+    client.close();
+}

@@ -15,6 +15,8 @@ pub enum Error {
     Missing,
     #[error("version_conflict")]
     Conflict,
+    #[error("already_withdrawn")]
+    AlreadyWithdrawn,
     #[error("not_withdrawn")]
     NotWithdrawn,
     #[error("has_successor")]
@@ -25,6 +27,8 @@ pub enum Error {
     Duplicate,
     #[error("forgotten_claim")]
     Forgotten,
+    #[error("missing_claim_salt")]
+    MissingSalt,
     #[error("storage_error")]
     Storage(#[from] rusqlite::Error),
     #[error("invalid_data")]
@@ -295,22 +299,48 @@ fn wiki_claim_hash(salt: &[u8], topic: &str, searchable: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+fn wiki_markdown_hash(salt: &[u8], topic: &str, normalized_markdown: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(salt);
+    hasher.update(b"\0wiki_md\0");
+    hasher.update(topic.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(normalized_markdown.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// forgotten_claims に既存行があるのにソルトが無い場合は fail-closed で拒否する。
+fn require_salt_if_forgotten(tx: &Connection) -> Result<Option<Vec<u8>>> {
+    if let Some(salt) = load_claim_salt(tx)? {
+        return Ok(Some(salt));
+    }
+    let has_claims = tx
+        .prepare("SELECT 1 FROM forgotten_claims LIMIT 1")?
+        .exists([])?;
+    if has_claims {
+        return Err(Error::MissingSalt);
+    }
+    Ok(None)
+}
+
 pub(crate) fn check_wiki_not_forgotten(
     tx: &Connection,
     topic: &str,
+    markdown: &str,
     searchable: &str,
 ) -> Result<()> {
     let schema_version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if schema_version < 5 {
         return Ok(());
     }
-    let Some(salt) = load_claim_salt(tx)? else {
+    let Some(salt) = require_salt_if_forgotten(tx)? else {
         return Ok(());
     };
-    let hash = wiki_claim_hash(&salt, topic, searchable);
+    let full_hash = wiki_claim_hash(&salt, topic, searchable);
+    let md_hash = wiki_markdown_hash(&salt, topic, &normalize(markdown));
     if tx
-        .prepare("SELECT 1 FROM forgotten_claims WHERE claim_hash=?1")?
-        .exists([&hash])?
+        .prepare("SELECT 1 FROM forgotten_claims WHERE claim_hash=?1 OR claim_hash=?2")?
+        .exists(params![full_hash, md_hash])?
     {
         return Err(Error::Forgotten);
     }
@@ -385,7 +415,7 @@ fn check_not_forgotten(
     if schema_version < 5 {
         return Ok(());
     }
-    let Some(salt) = load_claim_salt(tx)? else {
+    let Some(salt) = require_salt_if_forgotten(tx)? else {
         return Ok(());
     };
     let searchable = normalize(&fact.text);
@@ -737,20 +767,25 @@ pub fn forget(
     let reason = reason.expect("validated non-empty reason");
     let salt = ensure_claim_salt(&tx)?;
     // 生存レコードの引用が混ざる Wiki も本文混入防止のためページごと取り下げ、
-    // 同一本文の単純な再登録を防ぐハッシュを forgotten_claims へ残す（ON DELETE CASCADE で wiki_sources も除去）。
+    // 全体および markdown 単体のハッシュを forgotten_claims へ残す（ON DELETE CASCADE で wiki_sources も除去）。
     for topic in &unpublished_wiki {
-        if let Some(searchable) = tx
+        if let Some((markdown, searchable)) = tx
             .query_row(
-                "SELECT searchable FROM wiki_pages WHERE topic=?1",
+                "SELECT markdown, searchable FROM wiki_pages WHERE topic=?1",
                 [topic],
-                |r| r.get::<_, String>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?
         {
-            let hash = wiki_claim_hash(&salt, topic, &searchable);
+            let full_hash = wiki_claim_hash(&salt, topic, &searchable);
+            let md_hash = wiki_markdown_hash(&salt, topic, &normalize(&markdown));
             tx.execute(
                 "INSERT OR IGNORE INTO forgotten_claims(claim_hash, forgotten_at) VALUES (?1,?2)",
-                params![hash, now],
+                params![full_hash, now],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO forgotten_claims(claim_hash, forgotten_at) VALUES (?1,?2)",
+                params![md_hash, now],
             )?;
         }
         tx.execute("DELETE FROM wiki_pages WHERE topic=?1", [topic])?;
@@ -944,8 +979,10 @@ pub fn correct(db: &mut Connection, actor: &str, req: Correct) -> Result<Value> 
             {
                 return Err(Error::HasSuccessor);
             }
+            let old_fact_typed: Fact = serde_json::from_str(&old_fact_json)?;
+            check_not_forgotten(tx, &topic, &old_fact_typed, start.as_deref())?;
         } else if withdrawn {
-            return Err(Error::Conflict);
+            return Err(Error::AlreadyWithdrawn);
         }
         let now = timestamp(Utc::now());
         let mut old_end = end.clone();

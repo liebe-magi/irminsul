@@ -44,7 +44,7 @@ irminsul inspect camera-a --history
 - `sources/` に許可した原資料を置きます。エージェントは関連記録を調べ、`wiki/` に根拠付きの説明、`dreaming/reports/` に作業結果、`dreaming/proposals/` に保留事項を残します。
 - `record` と `correct` は MCP と同じ JSON 引数を標準入力から読みます。正本の変更には CLI を使い、直接の SQL 操作は読み取りに限ります。
 - 確認を終えたら、最初に取得した `after` と `through` を `irminsul finish-dream <after> <through>` に渡します。詳しくは[差分管理と完了手順](docs/runtime.md#ローカル-cli-と手動-dreaming)を参照してください。
-- 本人の明示的な依頼による物理削除はローカル CLI の `irminsul forget <id> [--chain] --reason <理由>` に限定しています（MCP からは実行できません）。物理削除は不可逆で `restore` でも戻せないため、事前に `irminsul backup` と `--dry-run` で影響範囲を確認し、`--reason` には忘却対象の本文や固有名詞を書かないでください。
+- 本人の明示的な依頼による物理削除はローカル CLI の `irminsul forget <id> [--chain] --reason <理由> --yes` に限定しています（MCP からは実行できません）。物理削除は不可逆で `restore` でも戻せないため、事前に `irminsul backup` と `--dry-run` で影響範囲を確認し、`--reason` には忘却対象の本文や固有名詞を書かないでください。
 
 ### Markdown から一つの記憶を移す
 

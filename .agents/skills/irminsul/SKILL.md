@@ -106,7 +106,9 @@ description: Irminsul（世界樹）で利用者の過去の出来事、所有�
 }
 ```
 
-**撤回の復帰（`restore`）**　誤って撤回した記録（同じ訂正系列上で後続記録を持たない撤回済み記録のみ）を、元の `valid_from`・`valid_until` と同じ履歴系列を保ったまま復帰させる。履歴で最新の `version` を確認して指定する。未撤回なら `not_withdrawn`、後続記録があれば `has_successor`、版ずれなら `version_conflict` が返る。復帰しても引用元の Wiki は自動で再公開されず `stale` のまま残る。
+**撤回の復帰（`restore`）**　誤って撤回した記録（同じ訂正系列上で後続記録 `previous_id` を持たない撤回済み記録のみ）を、元の `valid_from`・`valid_until` と同じ履歴系列を保ったまま復帰させる。履歴で最新の `version` を確認して指定する。
+- エラーの優先順位と対処：`version_conflict`（版ずれ）は再取得して確認する。`not_withdrawn`（未撤回）・`has_successor`（後続記録あり。後続が撤回済みでも拒否される）・`already_withdrawn`（撤回済み記録への非 `restore` 操作）・`forgotten_claim`（忘却済み主張）は再試行せず履歴を確認する。
+- 過去 `valid_until` を持つ記録は復帰しても `status: "ended"` となり通常検索には出ず、過去時点の `at` 照会でのみ見える。同一トピックの別系列（独立記録）とは別扱いであり、復帰時に独立記録と重複して並ぶことがある。復帰しても引用元の Wiki は自動で再公開されず `stale` のまま残る。
 
 ```json
 {
@@ -124,4 +126,4 @@ description: Irminsul（世界樹）で利用者の過去の出来事、所有�
 
 ### 物理削除（明示的な忘却）について
 
-`memory_correct` の `retract` は履歴に原文が残る論理撤回であり、物理削除ではない。履歴ごと物理削除したい依頼を受けた場合は、MCP ツールからは実行できない旨を伝え、本人がローカル環境で事前バックアップ（`irminsul backup`）と `--dry-run` 確認のうえ `irminsul forget` を実行するよう案内する。`forget` は不可逆で `restore` では戻せず、`--reason` に忘却対象の本文や固有名詞を書いてはならない。
+`memory_correct` の `retract` は履歴に原文が残る論理撤回であり、物理削除ではない。履歴ごと物理削除したい依頼を受けた場合は、MCP ツールからは実行できない旨を伝え、本人がローカル環境で事前バックアップ（`irminsul backup`）と `--dry-run` 確認のうえ `irminsul forget ... --reason <理由> --yes` を実行するよう案内する。`forget` は不可逆で `restore` では戻せず、`--reason` に忘却対象の本文や固有名詞を書いてはならない。

@@ -38,8 +38,8 @@ irminsul [--dir <data-directory>] <command>    Default: working directory
   inspect <key> [--history | --at <RFC3339>]
   search <query> [--history | --at <RFC3339>]
   record | correct                              Read one MCP arguments object from stdin
-  forget <id> [--chain] [--dry-run | --reason <text>]
-                                                Irreversibly delete memory (run backup first; do not put secrets in --reason)";
+  forget <id> [--chain] [--dry-run] [--reason <text> --yes]
+                                                Irreversibly delete memory (run backup and --dry-run first; --yes required)";
 
 pub fn is_command(arg: &str) -> bool {
     matches!(
@@ -75,6 +75,8 @@ pub fn is_command(arg: &str) -> bool {
     )
 }
 
+const FORGET_FLAGS: &[&str] = &["--chain", "--dry-run", "--reason", "--yes"];
+
 fn parse_forget<'a>(
     args: &'a [&'a str],
 ) -> Result<(&'a str, bool, bool, Option<&'a str>), SetupError> {
@@ -83,15 +85,35 @@ fn parse_forget<'a>(
     };
     let mut chain = false;
     let mut dry_run = false;
+    let mut confirmed = false;
     let mut reason = None;
     let mut iter = rest.iter();
     while let Some(&flag) = iter.next() {
         match flag {
-            "--chain" => chain = true,
-            "--dry-run" => dry_run = true,
+            "--chain" => {
+                if chain {
+                    return Err("duplicate --chain flag".into());
+                }
+                chain = true;
+            }
+            "--dry-run" => {
+                if dry_run {
+                    return Err("duplicate --dry-run flag".into());
+                }
+                dry_run = true;
+            }
+            "--yes" => {
+                if confirmed {
+                    return Err("duplicate --yes flag".into());
+                }
+                confirmed = true;
+            }
             "--reason" => {
+                if reason.is_some() {
+                    return Err("duplicate --reason flag".into());
+                }
                 let value = iter.next().ok_or("--reason requires text")?;
-                if matches!(*value, "--chain" | "--dry-run" | "--reason") {
+                if FORGET_FLAGS.contains(value) {
                     return Err("--reason requires text, not another flag".into());
                 }
                 reason = Some(*value);
@@ -99,8 +121,16 @@ fn parse_forget<'a>(
             _ => return Err(USAGE.into()),
         }
     }
-    if !dry_run && reason.is_none() {
-        return Err("forget requires --reason <text> (or use --dry-run to preview)".into());
+    if !dry_run {
+        if reason.is_none() {
+            return Err("forget requires --reason <text> (or use --dry-run to preview)".into());
+        }
+        if !confirmed {
+            return Err(
+                "forget is irreversible; run backup and --dry-run first, then pass --yes to execute"
+                    .into(),
+            );
+        }
     }
     Ok((id, chain, dry_run, reason))
 }

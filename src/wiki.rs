@@ -60,7 +60,7 @@ pub fn publish(db: &mut Connection, actor: &str, page: Page) -> Result<Value> {
     }
     let now = timestamp(Utc::now());
     let searchable = normalize(&format!("{}\n{}", page.markdown, page.questions.join("\n")));
-    crate::store::check_wiki_not_forgotten(&tx, &topic, &searchable)?;
+    crate::store::check_wiki_not_forgotten(&tx, &topic, &page.markdown, &searchable)?;
     tx.execute("DELETE FROM wiki_pages WHERE topic=?1", [&topic])?;
     tx.execute(
         "INSERT INTO wiki_pages(topic,markdown,questions,searchable,published_at,published_by)

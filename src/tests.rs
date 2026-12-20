@@ -245,6 +245,36 @@ fn failed_replacement_rolls_back_and_retraction_keeps_history() {
         "withdrawn"
     );
 
+    // 撤回済み記録への最新 version での再 retract / correct は already_withdrawn、古い version は version_conflict を返す。
+    let duplicate_retract = json!({"request_id":Uuid::new_v4(),"id":id,"version":2,"reason":"再撤回",
+        "revision":{"retract":{"source":{"kind":"observation","reference":"実測#1b"}}}});
+    assert!(matches!(
+        store::correct(
+            &mut db,
+            "a",
+            serde_json::from_value(duplicate_retract).unwrap()
+        ),
+        Err(store::Error::AlreadyWithdrawn)
+    ));
+    let mut edit_withdrawn = correction(&id);
+    edit_withdrawn["version"] = json!(2);
+    assert!(matches!(
+        store::correct(
+            &mut db,
+            "a",
+            serde_json::from_value(edit_withdrawn).unwrap()
+        ),
+        Err(store::Error::AlreadyWithdrawn)
+    ));
+    assert!(matches!(
+        store::correct(
+            &mut db,
+            "a",
+            serde_json::from_value(correction(&id)).unwrap()
+        ),
+        Err(store::Error::Conflict)
+    ));
+
     // 誤撤回の復帰は同じ ID・履歴系列のまま版を進めて有効化する。
     let restore = json!({"request_id":Uuid::new_v4(),"id":id,"version":2,"reason":"同個体と再確認",
         "revision":{"restore":{"source":{"kind":"observation","reference":"実測#2"}}}});
@@ -293,10 +323,10 @@ fn failed_replacement_rolls_back_and_retraction_keeps_history() {
         Err(store::Error::HasSuccessor)
     ));
 
-    // 期間終了済み（valid_until あり）の記録を誤撤回→restore すると valid_until を保ったまま ended で復帰し、
-    // 過去の at 照会に復活する（通常照会の現行記録には出ない）。
+    // 期間終了済み（valid_until あり）の記録を Change -> 後続の単独 forget -> 誤撤回 -> restore すると
+    // valid_until を保ったまま ended で復帰し、過去の at 照会と履歴に復活する（通常 get/search には出ない）。
     let owned = save(&mut db, record("所有中")).unwrap();
-    store::correct(
+    let changed = store::correct(
         &mut db,
         "a",
         serde_json::from_value(json!({
@@ -306,44 +336,245 @@ fn failed_replacement_rolls_back_and_retraction_keeps_history() {
         .unwrap(),
     )
     .unwrap();
-    // 独立に作成した終了済み記録（後続記録なし）で誤撤回→restore の valid_until 維持を検証する。
-    let past_only = save(&mut db, record("仮の所有")).unwrap();
-    db.execute(
-        "UPDATE memories SET valid_until=?1 WHERE id=?2",
-        rusqlite::params![JUNE, past_only["id"].as_str().unwrap()],
+    store::forget(
+        &mut db,
+        "local",
+        changed["new"]["id"].as_str().unwrap().parse().unwrap(),
+        false,
+        false,
+        Some("後続のみ忘却"),
     )
     .unwrap();
     store::correct(
         &mut db,
         "a",
         serde_json::from_value(json!({
-            "request_id": Uuid::new_v4(), "id": past_only["id"], "version": 1, "reason": "誤撤回",
+            "request_id": Uuid::new_v4(), "id": owned["id"], "version": 2, "reason": "誤撤回",
             "revision": {"retract": {"source": {"kind": "statement", "reference": "会話D"}}}
         }))
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        get(&db, json!({"key": past_only["id"], "at": MAY})),
-        json!([])
-    );
+    assert_eq!(get(&db, json!({"key": owned["id"], "at": MAY})), json!([]));
     let restored_ended = store::correct(
         &mut db,
         "a",
         serde_json::from_value(json!({
-            "request_id": Uuid::new_v4(), "id": past_only["id"], "version": 2, "reason": "誤撤回取消",
+            "request_id": Uuid::new_v4(), "id": owned["id"], "version": 3, "reason": "誤撤回取消",
             "revision": {"restore": {"source": {"kind": "statement", "reference": "会話E"}}}
         }))
         .unwrap(),
     )
     .unwrap();
     assert_eq!(restored_ended["old"]["status"], "ended");
-    assert_eq!(restored_ended["old"]["valid_until"], JUNE);
-    assert_eq!(get(&db, json!({"key": past_only["id"]})), json!([]));
     assert_eq!(
-        get(&db, json!({"key": past_only["id"], "at": MAY}))[0]["status"],
+        restored_ended["old"]["valid_until"],
+        changed["old"]["valid_until"]
+    );
+    assert_eq!(
+        restored_ended["old"]["valid_until"],
+        "2025-06-01T01:00:00.000000000Z"
+    );
+    assert_eq!(get(&db, json!({"key": owned["id"]})), json!([]));
+    let search_default = store::lookup(
+        &db,
+        Lookup::Search(serde_json::from_value(json!({"query": "所有中"})).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(search_default["records"], json!([]));
+    assert_eq!(
+        get(&db, json!({"key": owned["id"], "at": MAY}))[0]["status"],
         "current"
     );
+    assert_eq!(
+        get(&db, json!({"key": owned["id"], "history": true}))[0]["status"],
+        "ended"
+    );
+}
+
+#[test]
+fn restore_rules_cover_independent_records_chains_and_forgotten_claims() {
+    let mut db = Connection::open_in_memory().unwrap();
+    store::migrate(&mut db).unwrap();
+
+    // (a) 独立して記録した同一トピック・本文の別記録は restore を阻害せず、復帰後は2件共存する。
+    let a1 = save(&mut db, record("独立重複テスト")).unwrap();
+    store::correct(
+        &mut db,
+        "a",
+        serde_json::from_value(json!({
+            "request_id": Uuid::new_v4(), "id": a1["id"], "version": 1, "reason": "誤撤回",
+            "revision": {"retract": {"source": {"kind": "statement", "reference": "r1"}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut a2_req = record("独立重複テスト");
+    a2_req["fact"]["source"]["reference"] = json!("別会話#1");
+    let _a2 = save(&mut db, a2_req).unwrap();
+    let restored = store::correct(
+        &mut db,
+        "a",
+        serde_json::from_value(json!({
+            "request_id": Uuid::new_v4(), "id": a1["id"], "version": 2, "reason": "復帰",
+            "revision": {"restore": {"source": {"kind": "statement", "reference": "r2"}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restored["old"]["status"], "current");
+    let active = store::lookup(
+        &db,
+        Lookup::Search(serde_json::from_value(json!({"query": "独立重複テスト"})).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(active["records"].as_array().unwrap().len(), 2);
+
+    // (b) 撤回済みの後続記録が存在する場合でも、親の restore は has_successor で拒否される。
+    let mut p_req = record("親記録");
+    p_req["topic"] = json!("chain-b");
+    p_req["aliases"] = json!([]);
+    let parent = save(&mut db, p_req).unwrap();
+    let child_res = store::correct(
+        &mut db,
+        "a",
+        serde_json::from_value(json!({
+            "request_id": Uuid::new_v4(), "id": parent["id"], "version": 1, "reason": "訂正",
+            "revision": {"correct": {"replacement": fact("子記録", "c1")}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    store::correct(
+        &mut db,
+        "a",
+        serde_json::from_value(json!({
+            "request_id": Uuid::new_v4(), "id": child_res["new"]["id"], "version": 1, "reason": "子も撤回",
+            "revision": {"retract": {"source": {"kind": "statement", "reference": "c2"}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        store::correct(
+            &mut db,
+            "a",
+            serde_json::from_value(json!({
+                "request_id": Uuid::new_v4(), "id": parent["id"], "version": 2, "reason": "親復帰試行",
+                "revision": {"restore": {"source": {"kind": "statement", "reference": "c3"}}}
+            }))
+            .unwrap(),
+        ),
+        Err(store::Error::HasSuccessor)
+    ));
+
+    // (c) 3連チェーン A -> B -> C で中間 B を単独 forget すると C.previous_id = A に付け替わるため
+    // A の restore は依然 has_successor。さらに末尾 C を単独 forget すれば A を restore できる。
+    let mut a_req = record("チェーンA");
+    a_req["topic"] = json!("chain-c");
+    a_req["aliases"] = json!([]);
+    let rec_a = save(&mut db, a_req).unwrap();
+    let rec_b = store::correct(
+        &mut db,
+        "a",
+        serde_json::from_value(json!({
+            "request_id": Uuid::new_v4(), "id": rec_a["id"], "version": 1, "reason": "A->B",
+            "revision": {"correct": {"replacement": fact("チェーンB", "ch1")}}
+        }))
+        .unwrap(),
+    )
+    .unwrap()["new"]
+        .take();
+    let rec_c = store::correct(
+        &mut db,
+        "a",
+        serde_json::from_value(json!({
+            "request_id": Uuid::new_v4(), "id": rec_b["id"], "version": 1, "reason": "B->C",
+            "revision": {"correct": {"replacement": fact("チェーンC", "ch2")}}
+        }))
+        .unwrap(),
+    )
+    .unwrap()["new"]
+        .take();
+    store::forget(
+        &mut db,
+        "local",
+        rec_b["id"].as_str().unwrap().parse().unwrap(),
+        false,
+        false,
+        Some("中間Bを忘却"),
+    )
+    .unwrap();
+    assert!(matches!(
+        store::correct(
+            &mut db,
+            "a",
+            serde_json::from_value(json!({
+                "request_id": Uuid::new_v4(), "id": rec_a["id"], "version": 2, "reason": "中間忘却後のA復帰",
+                "revision": {"restore": {"source": {"kind": "statement", "reference": "ch3"}}}
+            }))
+            .unwrap(),
+        ),
+        Err(store::Error::HasSuccessor)
+    ));
+    store::forget(
+        &mut db,
+        "local",
+        rec_c["id"].as_str().unwrap().parse().unwrap(),
+        false,
+        false,
+        Some("末尾Cも忘却"),
+    )
+    .unwrap();
+    let restored_a = store::correct(
+        &mut db,
+        "a",
+        serde_json::from_value(json!({
+            "request_id": Uuid::new_v4(), "id": rec_a["id"], "version": 2, "reason": "末尾忘却後のA復帰",
+            "revision": {"restore": {"source": {"kind": "statement", "reference": "ch4"}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restored_a["old"]["status"], "current");
+
+    // (d) 同じ主張（topic/text/valid_from 一致）を持つ後続を単独 forget した後は、前任の restore も forgotten_claim で阻止する。
+    let mut f_req = record("忘却すべき主張");
+    f_req["topic"] = json!("chain-f");
+    f_req["aliases"] = json!([]);
+    let rec_x = save(&mut db, f_req).unwrap();
+    let rec_y = store::correct(
+        &mut db,
+        "a",
+        serde_json::from_value(json!({
+            "request_id": Uuid::new_v4(), "id": rec_x["id"], "version": 1, "reason": "出典差替",
+            "revision": {"correct": {"replacement": fact("忘却すべき主張", "別出典#2")}}
+        }))
+        .unwrap(),
+    )
+    .unwrap()["new"]
+        .take();
+    store::forget(
+        &mut db,
+        "local",
+        rec_y["id"].as_str().unwrap().parse().unwrap(),
+        false,
+        false,
+        Some("主張を忘却"),
+    )
+    .unwrap();
+    assert!(matches!(
+        store::correct(
+            &mut db,
+            "a",
+            serde_json::from_value(json!({
+                "request_id": Uuid::new_v4(), "id": rec_x["id"], "version": 2, "reason": "前任からの復活試行",
+                "revision": {"restore": {"source": {"kind": "statement", "reference": "ch5"}}}
+            }))
+            .unwrap(),
+        ),
+        Err(store::Error::Forgotten)
+    ));
 }
 
 #[test]
@@ -490,6 +721,13 @@ fn future_occurred_at_is_scheduled_and_interval_takes_precedence_over_occurred_a
     let fetched_future = get(&db, json!({"key": saved_future["id"]}));
     assert_eq!(fetched_future[0]["status"], "scheduled");
     assert_eq!(fetched_future[0]["temporal_kind"], "occurrence");
+    let searched_future = store::lookup(
+        &db,
+        Lookup::Search(serde_json::from_value(json!({"query": "点検予定"})).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(searched_future["records"][0]["status"], "scheduled");
+    assert_eq!(searched_future["records"][0]["temporal_kind"], "occurrence");
 
     // valid_from と occurred_at の両方がある場合は通常照会・at 照会ともに interval が優先される。
     let mut both = record("購入時から所有");
@@ -625,4 +863,65 @@ async fn http_server_refuses_older_schema_without_enabling_wal_and_repairs_missi
     )
     .unwrap();
     assert_eq!(forgotten["forgotten_ids"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn missing_claim_salt_fails_closed_and_migrate_preserves_existing_salt() {
+    use irminsul::wiki;
+
+    let mut db = Connection::open_in_memory().unwrap();
+    store::migrate(&mut db).unwrap();
+    let rec = save(&mut db, record("ソルト検証記録")).unwrap();
+    store::forget(
+        &mut db,
+        "local",
+        rec["id"].as_str().unwrap().parse().unwrap(),
+        false,
+        false,
+        Some("ソルト生成"),
+    )
+    .unwrap();
+
+    // 再 migrate でも既存 claim_salt が上書きされないこと。
+    let salt_before: Vec<u8> = db
+        .query_row(
+            "SELECT value FROM forget_meta WHERE key='claim_salt'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    store::migrate(&mut db).unwrap();
+    let salt_after: Vec<u8> = db
+        .query_row(
+            "SELECT value FROM forget_meta WHERE key='claim_salt'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(salt_before, salt_after);
+
+    // 生存中の別記録を用意してから forget_meta を欠落させる（forgotten_claims に履歴がある状態）。
+    let alive = save(&mut db, record("生存記録")).unwrap();
+    db.execute_batch("DROP TABLE forget_meta;").unwrap();
+
+    // record / correct / wiki::publish はいずれも missing_claim_salt で fail-closed する。
+    assert!(matches!(
+        save(&mut db, record("新規試行")),
+        Err(store::Error::MissingSalt)
+    ));
+    let mut edit = correction(&alive["id"]);
+    edit["revision"]["correct"]["replacement"]["text"] = json!("書き換え試行");
+    assert!(matches!(
+        store::correct(&mut db, "a", serde_json::from_value(edit).unwrap()),
+        Err(store::Error::MissingSalt)
+    ));
+    let page = json!({
+        "topic": "camera-a",
+        "markdown": "# ページ\n内容",
+        "sources": [{"id": alive["id"], "version": 1}]
+    });
+    assert!(matches!(
+        wiki::publish(&mut db, "local", serde_json::from_value(page).unwrap()),
+        Err(store::Error::MissingSalt)
+    ));
 }
