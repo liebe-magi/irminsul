@@ -144,6 +144,7 @@ fn prepare(mut db: Connection) -> Result<Arc<Mutex<Connection>>, SetupError> {
     } else if version > store::SCHEMA {
         return Err(store::Error::Schema.into());
     } else {
+        store::ensure_forget_meta(&db)?;
         store::enable_wal(&db)?;
     }
     Ok(Arc::new(Mutex::new(db)))

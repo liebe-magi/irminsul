@@ -33,7 +33,7 @@ pub fn stats(db: &Connection) -> Result<Value, Error> {
         |r| r.get(0),
     )?;
     let wiki_pages = crate::wiki::index(&tx)?;
-    let mut wiki = [0_i64; 5];
+    let mut wiki = [0_i64; 6];
     if let Some(pages) = wiki_pages["pages"].as_array() {
         for page in pages {
             match page["state"].as_str() {
@@ -42,9 +42,19 @@ pub fn stats(db: &Connection) -> Result<Value, Error> {
                 Some("pending_review") => wiki[2] += 1,
                 Some("stale") => wiki[3] += 1,
                 Some("missing") => wiki[4] += 1,
-                _ => (),
+                _ => wiki[5] += 1,
             }
         }
+    }
+    let mut wiki_summary = json!({
+        "current": wiki[0],
+        "partial": wiki[1],
+        "pending_review": wiki[2],
+        "stale": wiki[3],
+        "missing": wiki[4]
+    });
+    if wiki[5] > 0 {
+        wiki_summary["unknown"] = json!(wiki[5]);
     }
     Ok(json!({
         "records": total,
@@ -53,13 +63,7 @@ pub fn stats(db: &Connection) -> Result<Value, Error> {
         "last_dream": after,
         "pending_changes": pending,
         "pending_sources": pending_sources,
-        "wiki": {
-            "current": wiki[0],
-            "partial": wiki[1],
-            "pending_review": wiki[2],
-            "stale": wiki[3],
-            "missing": wiki[4]
-        }
+        "wiki": wiki_summary
     }))
 }
 

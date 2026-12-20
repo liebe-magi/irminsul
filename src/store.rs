@@ -15,6 +15,10 @@ pub enum Error {
     Missing,
     #[error("version_conflict")]
     Conflict,
+    #[error("not_withdrawn")]
+    NotWithdrawn,
+    #[error("has_successor")]
+    HasSuccessor,
     #[error("request_id_reused")]
     Reused,
     #[error("duplicate_claim")]
@@ -80,9 +84,26 @@ pub fn migrate(db: &mut Connection) -> Result<()> {
     }
     if version < 5 {
         tx.execute_batch(include_str!("forget.sql"))?;
+    } else {
+        // 中間開発版の v5 DB に forget_meta が欠落している場合も冪等に修復する。
+        ensure_forget_meta_in_tx(&tx)?;
     }
     tx.commit()?;
     enable_wal(db)?;
+    Ok(())
+}
+
+pub fn ensure_forget_meta(db: &Connection) -> Result<()> {
+    ensure_forget_meta_in_tx(db)
+}
+
+fn ensure_forget_meta_in_tx(tx: &Connection) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS forget_meta (
+            key TEXT PRIMARY KEY NOT NULL,
+            value BLOB NOT NULL
+        ) STRICT;",
+    )?;
     Ok(())
 }
 
@@ -234,6 +255,12 @@ fn status(
 }
 
 fn load_claim_salt(tx: &Connection) -> Result<Option<Vec<u8>>> {
+    let exists = tx
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='forget_meta'")?
+        .exists([])?;
+    if !exists {
+        return Ok(None);
+    }
     Ok(tx
         .query_row(
             "SELECT value FROM forget_meta WHERE key='claim_salt'",
@@ -244,6 +271,7 @@ fn load_claim_salt(tx: &Connection) -> Result<Option<Vec<u8>>> {
 }
 
 fn ensure_claim_salt(tx: &Connection) -> Result<Vec<u8>> {
+    ensure_forget_meta_in_tx(tx)?;
     if let Some(salt) = load_claim_salt(tx)? {
         return Ok(salt);
     }
@@ -255,6 +283,38 @@ fn ensure_claim_salt(tx: &Connection) -> Result<Vec<u8>> {
         [&salt],
     )?;
     Ok(salt)
+}
+
+fn wiki_claim_hash(salt: &[u8], topic: &str, searchable: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(salt);
+    hasher.update(b"\0wiki\0");
+    hasher.update(topic.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(searchable.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+pub(crate) fn check_wiki_not_forgotten(
+    tx: &Connection,
+    topic: &str,
+    searchable: &str,
+) -> Result<()> {
+    let schema_version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if schema_version < 5 {
+        return Ok(());
+    }
+    let Some(salt) = load_claim_salt(tx)? else {
+        return Ok(());
+    };
+    let hash = wiki_claim_hash(&salt, topic, searchable);
+    if tx
+        .prepare("SELECT 1 FROM forgotten_claims WHERE claim_hash=?1")?
+        .exists([&hash])?
+    {
+        return Err(Error::Forgotten);
+    }
+    Ok(())
 }
 
 fn claim_hash(
@@ -543,6 +603,7 @@ pub fn remove_alias(db: &mut Connection, alias: &str, topic: &str) -> Result<Val
 
 const FORGET_NOT_DELETED: &[&str] = &[
     "sources/ 配下の原本ファイル",
+    "共有資料の登録メタデータ（DB 内の documents / document_versions と sha256）",
     "作成済みのバックアップファイル（backups/ および外部保存先）",
     "wiki/・dreaming/ 配下のローカル作業ファイル",
     "wiki_sources に紐づかない自由文の Wiki 言及（必要なら search で確認し wiki-unpublish で取り下げ）",
@@ -674,13 +735,28 @@ pub fn forget(
     }
 
     let reason = reason.expect("validated non-empty reason");
-    // 生存レコードの引用が混ざる Wiki も本文混入防止のためページごと取り下げる（ON DELETE CASCADE で wiki_sources も除去）。
+    let salt = ensure_claim_salt(&tx)?;
+    // 生存レコードの引用が混ざる Wiki も本文混入防止のためページごと取り下げ、
+    // 同一本文の単純な再登録を防ぐハッシュを forgotten_claims へ残す（ON DELETE CASCADE で wiki_sources も除去）。
     for topic in &unpublished_wiki {
+        if let Some(searchable) = tx
+            .query_row(
+                "SELECT searchable FROM wiki_pages WHERE topic=?1",
+                [topic],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            let hash = wiki_claim_hash(&salt, topic, &searchable);
+            tx.execute(
+                "INSERT OR IGNORE INTO forgotten_claims(claim_hash, forgotten_at) VALUES (?1,?2)",
+                params![hash, now],
+            )?;
+        }
         tx.execute("DELETE FROM wiki_pages WHERE topic=?1", [topic])?;
     }
 
     // 2. DB 固有ソルト付きの一方向ハッシュと監査控えを保存する（本文・トピック名は複製しない）。
-    let salt = ensure_claim_salt(&tx)?;
     for (mem_id, topic, searchable, fact_json, valid_from, _, chain_id) in &targets {
         tx.execute(
             "INSERT OR REPLACE INTO forgotten_records(memory_id, chain_id, forgotten_at, forgotten_by, reason)
@@ -855,14 +931,20 @@ pub fn correct(db: &mut Connection, actor: &str, req: Correct) -> Result<Value> 
         let old_fact: Value = serde_json::from_str(&old_fact_json)?;
         let old_occurred_nanos = fact_occurred_at_nanos(&old_fact);
         let restoring = matches!(req.revision, Revision::Restore { .. });
-        if version != req.version || withdrawn != restoring {
+        if version != req.version {
             return Err(Error::Conflict);
         }
-        if restoring
-            && tx
+        if restoring {
+            if !withdrawn {
+                return Err(Error::NotWithdrawn);
+            }
+            if tx
                 .prepare("SELECT 1 FROM memories WHERE previous_id=?1")?
                 .exists([&id])?
-        {
+            {
+                return Err(Error::HasSuccessor);
+            }
+        } else if withdrawn {
             return Err(Error::Conflict);
         }
         let now = timestamp(Utc::now());
@@ -920,7 +1002,13 @@ pub fn correct(db: &mut Connection, actor: &str, req: Correct) -> Result<Value> 
             &now,
         );
         Ok(json!({
-            "old": {"id": id, "version": version+1, "status": state, "temporal_kind": old_kind},
+            "old": {
+                "id": id,
+                "version": version + 1,
+                "status": state,
+                "temporal_kind": old_kind,
+                "valid_until": old_end
+            },
             "new": new
         }))
     })

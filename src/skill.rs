@@ -53,9 +53,18 @@ pub fn show(kind: &str) -> Result<Value, SetupError> {
 }
 
 pub fn check_file(path: &Path, kind: &str) -> Result<Value, SetupError> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::Read;
+
     let (name, markdown) = embedded(kind)?;
     let expected = sha256_hex(markdown.as_bytes());
-    let actual_bytes = std::fs::read(path)?;
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let mut file = std::fs::File::from(open(path, flags, Mode::empty())?);
+    if !file.metadata()?.is_file() {
+        return Err(format!("{}: expected a regular file", path.display()).into());
+    }
+    let mut actual_bytes = Vec::new();
+    file.read_to_end(&mut actual_bytes)?;
     let actual = sha256_hex(&actual_bytes);
     if actual != expected {
         return Err(format!(

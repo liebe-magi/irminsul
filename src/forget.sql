@@ -13,7 +13,7 @@ CREATE TABLE forgotten_records (
 ) STRICT;
 
 -- DB 固有のランダムソルト等のメタデータ。
-CREATE TABLE forget_meta (
+CREATE TABLE IF NOT EXISTS forget_meta (
     key TEXT PRIMARY KEY NOT NULL,
     value BLOB NOT NULL
 ) STRICT;

@@ -11,51 +11,97 @@ use uuid::Uuid;
 
 pub const DB: &str = "irminsul.sqlite3";
 const DREAM_LOCK: &str = "dreaming/lock.json";
+const MIN_LOCK_TTL_SECS: i64 = 1;
+const MAX_LOCK_TTL_SECS: i64 = 604_800;
 const DEFAULT_LOCK_TTL_SECS: i64 = 1800;
 
-fn parse_lock_metadata(path: &Path) -> Option<(Value, bool)> {
-    let bytes = read_private_file(path).ok()?;
-    let current: Value = serde_json::from_slice(&bytes).ok()?;
-    let expired = current["expires_at"]
+enum LockState {
+    Active(Value),
+    Expired(Value),
+    Corrupted,
+}
+
+fn validate_ttl(ttl: i64) -> Result<chrono::Duration, SetupError> {
+    if !(MIN_LOCK_TTL_SECS..=MAX_LOCK_TTL_SECS).contains(&ttl) {
+        return Err(format!(
+            "lock ttl must be between {MIN_LOCK_TTL_SECS} and {MAX_LOCK_TTL_SECS} seconds"
+        )
+        .into());
+    }
+    Ok(chrono::Duration::seconds(ttl))
+}
+
+fn inspect_lock(path: &Path) -> LockState {
+    let Ok(bytes) = read_private_file(path) else {
+        return LockState::Corrupted;
+    };
+    let Ok(current) = serde_json::from_slice::<Value>(&bytes) else {
+        return LockState::Corrupted;
+    };
+    let now = chrono::Utc::now();
+    // expires_at がある場合はそれを正とし、旧形式（acquired_at のみ）は既定 TTL から失効を推定する。
+    let expires = current["expires_at"]
         .as_str()
         .and_then(|s| s.parse::<chrono::DateTime<chrono::Utc>>().ok())
-        .is_some_and(|exp| exp <= chrono::Utc::now());
-    Some((current, expired))
+        .or_else(|| {
+            current["acquired_at"]
+                .as_str()
+                .and_then(|s| s.parse::<chrono::DateTime<chrono::Utc>>().ok())
+                .and_then(|t| {
+                    t.checked_add_signed(chrono::Duration::seconds(DEFAULT_LOCK_TTL_SECS))
+                })
+        });
+    match expires {
+        Some(exp) if exp <= now => LockState::Expired(current),
+        Some(_) => LockState::Active(current),
+        None => LockState::Corrupted,
+    }
 }
 
 /// 競合エラーにトークンを決して含めないよう、安全な項目だけを整形する。
-fn describe_lock(path: &Path) -> String {
-    let Some((current, expired)) = parse_lock_metadata(path) else {
-        return "unreadable lock file".to_owned();
-    };
-    let actor = current["actor"].as_str().unwrap_or("unknown");
-    let pid = current["pid"].as_u64().unwrap_or(0);
-    let acquired = current["acquired_at"].as_str().unwrap_or("unknown");
-    let expires = current["expires_at"].as_str().unwrap_or("unknown");
-    let state = if expired { "expired" } else { "active" };
-    format!("actor={actor} pid={pid} acquired_at={acquired} expires_at={expires} state={state}")
+fn describe_lock(state: &LockState) -> String {
+    match state {
+        LockState::Corrupted => "corrupted lock file; recover with dream-unlock --force".to_owned(),
+        LockState::Active(current) | LockState::Expired(current) => {
+            let actor = current["actor"].as_str().unwrap_or("unknown");
+            let acquired = current["acquired_at"].as_str().unwrap_or("unknown");
+            let expires = current["expires_at"].as_str().unwrap_or("inferred");
+            let kind = if matches!(state, LockState::Expired(_)) {
+                "expired"
+            } else {
+                "active"
+            };
+            format!("actor={actor} acquired_at={acquired} expires_at={expires} state={kind}")
+        }
+    }
 }
 
 pub fn dream_lock(dir: &Path, actor: &str, ttl_secs: Option<i64>) -> Result<Value, SetupError> {
-    let ttl = ttl_secs.unwrap_or(DEFAULT_LOCK_TTL_SECS);
-    if ttl < 0 {
-        return Err("lock ttl must be non-negative".into());
-    }
+    let duration = validate_ttl(ttl_secs.unwrap_or(DEFAULT_LOCK_TTL_SECS))?;
     let dreaming = dir.join("dreaming");
     if !dreaming.try_exists()? {
         private_dir(&dreaming)?;
     }
     let path = dir.join(DREAM_LOCK);
-    // 失効済みのロックだけ自動で掃除してから新規取得を試みる。
-    if path.try_exists()?
-        && let Some((_, true)) = parse_lock_metadata(&path)
-    {
-        let _ = fs::remove_file(&path);
+    let mut reclaimed_actor: Option<String> = None;
+    // 失効済みのロックだけ自動で回収し、回収した事実を応答に含める。
+    if path.try_exists()? {
+        match inspect_lock(&path) {
+            LockState::Expired(prev) => {
+                reclaimed_actor = Some(prev["actor"].as_str().unwrap_or("unknown").to_owned());
+                let _ = fs::remove_file(&path);
+            }
+            state @ (LockState::Active(_) | LockState::Corrupted) => {
+                return Err(format!("dreaming_locked ({})", describe_lock(&state)).into());
+            }
+        }
     }
     let now = chrono::Utc::now();
-    let expires = now + chrono::Duration::seconds(ttl);
+    let expires = now
+        .checked_add_signed(duration)
+        .ok_or("lock ttl overflow")?;
     let token = Uuid::new_v4().to_string();
-    let payload = json!({
+    let mut payload = json!({
         "token": token,
         "actor": actor,
         "pid": std::process::id(),
@@ -70,35 +116,107 @@ pub fn dream_lock(dir: &Path, actor: &str, ttl_secs: Option<i64>) -> Result<Valu
         temp.as_file().sync_all()?;
     }
     match temp.persist_noclobber(&path) {
-        Ok(_) => Ok(payload),
+        Ok(_) => {
+            if let Some(prev) = reclaimed_actor {
+                payload["reclaimed"] = json!(true);
+                payload["previous_actor"] = json!(prev);
+            }
+            Ok(payload)
+        }
         Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            Err(format!("dreaming_locked ({})", describe_lock(&path)).into())
+            let state = inspect_lock(&path);
+            Err(format!("dreaming_locked ({})", describe_lock(&state)).into())
         }
         Err(err) => Err(err.error.into()),
     }
 }
 
-pub fn dream_unlock(dir: &Path, token: Option<&str>, force: bool) -> Result<Value, SetupError> {
+pub fn dream_lock_renew(
+    dir: &Path,
+    token: &str,
+    ttl_secs: Option<i64>,
+) -> Result<Value, SetupError> {
+    let duration = validate_ttl(ttl_secs.unwrap_or(DEFAULT_LOCK_TTL_SECS))?;
+    let dreaming = dir.join("dreaming");
+    let path = dir.join(DREAM_LOCK);
+    if !path.try_exists()? {
+        return Err(store::Error::Missing.into());
+    }
+    let mut current = match inspect_lock(&path) {
+        LockState::Active(v) | LockState::Expired(v) => v,
+        LockState::Corrupted => {
+            return Err("corrupted lock file; recover with dream-unlock --force".into());
+        }
+    };
+    if current["token"].as_str() != Some(token) {
+        return Err(store::Error::Conflict.into());
+    }
+    let now = chrono::Utc::now();
+    let expires = now
+        .checked_add_signed(duration)
+        .ok_or("lock ttl overflow")?;
+    current["expires_at"] = json!(expires.to_rfc3339());
+    let mut temp = NamedTempFile::new_in(&dreaming)?;
+    {
+        use std::io::Write;
+        temp.write_all(current.to_string().as_bytes())?;
+        temp.as_file().sync_all()?;
+    }
+    temp.persist(&path).map_err(|e| e.error)?;
+    current["renewed"] = json!(true);
+    Ok(current)
+}
+
+pub fn dream_unlock(
+    dir: &Path,
+    token: Option<&str>,
+    force: bool,
+    allow_active: bool,
+) -> Result<Value, SetupError> {
     let path = dir.join(DREAM_LOCK);
     if !path.try_exists()? {
         return Ok(json!({"unlocked": false}));
     }
-    let parsed = parse_lock_metadata(&path);
+    let state = inspect_lock(&path);
     if !force {
-        let Some((current, _)) = &parsed else {
-            return Err("unreadable lock file; use dream-unlock --force to recover".into());
-        };
-        if current["token"].as_str() != token {
-            return Err(store::Error::Conflict.into());
+        match &state {
+            LockState::Active(current) | LockState::Expired(current) => {
+                if current["token"].as_str() != token {
+                    return Err(store::Error::Conflict.into());
+                }
+            }
+            LockState::Corrupted => {
+                return Err("corrupted lock file; use dream-unlock --force to recover".into());
+            }
         }
+    } else if matches!(state, LockState::Active(_)) && !allow_active {
+        return Err(format!(
+            "dreaming_lock_active ({}); pass the lock token, wait for expiration, or use --force --allow-active",
+            describe_lock(&state)
+        )
+        .into());
     }
     fs::remove_file(&path)?;
     let mut out = json!({"unlocked": true});
     if force {
         out["forced"] = json!(true);
-        if let Some((current, expired)) = parsed {
-            out["previous_actor"] = current["actor"].clone();
-            out["was_expired"] = json!(expired);
+        match state {
+            LockState::Active(current) => {
+                eprintln!(
+                    "warning: forcibly released active Dreaming lock held by {}",
+                    current["actor"].as_str().unwrap_or("unknown")
+                );
+                out["forced_active"] = json!(true);
+                out["previous_actor"] = current["actor"].clone();
+                out["was_expired"] = json!(false);
+            }
+            LockState::Expired(current) => {
+                out["previous_actor"] = current["actor"].clone();
+                out["was_expired"] = json!(true);
+            }
+            LockState::Corrupted => {
+                out["corrupted"] = json!(true);
+            }
         }
     }
     Ok(out)
@@ -328,7 +446,7 @@ pub fn backup(dir: &Path, db: &Connection, output: Option<&Path>) -> Result<Valu
                 };
                 let parent = data_dir(parent_path).map_err(|e| {
                     format!(
-                        "backup output parent directory {} is not accessible: {e}",
+                        "backup output parent directory {} is not accessible (create it first): {e}",
                         parent_path.display()
                     )
                 })?;

@@ -44,6 +44,7 @@ irminsul inspect camera-a --history
 - `sources/` に許可した原資料を置きます。エージェントは関連記録を調べ、`wiki/` に根拠付きの説明、`dreaming/reports/` に作業結果、`dreaming/proposals/` に保留事項を残します。
 - `record` と `correct` は MCP と同じ JSON 引数を標準入力から読みます。正本の変更には CLI を使い、直接の SQL 操作は読み取りに限ります。
 - 確認を終えたら、最初に取得した `after` と `through` を `irminsul finish-dream <after> <through>` に渡します。詳しくは[差分管理と完了手順](docs/runtime.md#ローカル-cli-と手動-dreaming)を参照してください。
+- 本人の明示的な依頼による物理削除はローカル CLI の `irminsul forget <id> [--chain] --reason <理由>` に限定しています（MCP からは実行できません）。物理削除は不可逆で `restore` でも戻せないため、事前に `irminsul backup` と `--dry-run` で影響範囲を確認し、`--reason` には忘却対象の本文や固有名詞を書かないでください。
 
 ### Markdown から一つの記憶を移す
 
@@ -85,7 +86,7 @@ irminsul inspect k72 --at 2025-05-03T12:00:00+09:00
 irminsul inspect k72 --at 2025-05-03T12:00:01+09:00
 ```
 
-`valid_from` がある記録は `occurred_at` の有無にかかわらず `temporal_kind: "interval"`（継続状態）として扱われ、`valid_from` がなく `occurred_at` のみを持つ記録は `temporal_kind: "occurrence"`（過去の観測は `status: "occurred"`、未来の予定は `status: "scheduled"`）になります。通常の検索・取得は `current` と `occurred` の両方を返します（`status == "current"` だけで絞り込むと単発観測が落ちる点に注意してください）。過去に北棟で確認したことから現在の所在は判断できません。
+`valid_from` がある記録は `occurred_at` の有無にかかわらず `temporal_kind: "interval"`（継続状態）として扱われ、`valid_from` がなく `occurred_at` のみを持つ記録は `temporal_kind: "occurrence"`（過去の観測は `status: "occurred"`、未来の予定は `status: "scheduled"`）になります。通常の検索・取得は `current`・`occurred`・`scheduled` を返します（`status == "current"` だけで絞り込むと単発観測や未来の予定が落ちる点に注意してください）。過去に北棟で確認したことから現在の所在は判断できません。
 
 ### Wiki を登録して検索する
 

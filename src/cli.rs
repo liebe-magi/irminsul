@@ -31,8 +31,10 @@ irminsul [--dir <data-directory>] <command>    Default: working directory
   alias-remove <alias> <topic>                  Remove an alias from a topic
   changes --since-last-dream                    Up to 100 changes, no acknowledgement
   finish-dream <after> <through>                Mark the reviewed range complete
-  dream-lock [--ttl <seconds>]                  Acquire a cooperative Dreaming lock (default 1800s)
-  dream-unlock <token> | --force                Release the exclusive Dreaming lock
+  dream-lock [--ttl <seconds>]                  Acquire a cooperative Dreaming lock (1..604800s, default 1800s)
+  dream-lock --renew <token> [--ttl <seconds>]  Extend an existing Dreaming lock
+  dream-unlock <token> | --force [--allow-active]
+                                                Release the cooperative Dreaming lock
   inspect <key> [--history | --at <RFC3339>]
   search <query> [--history | --at <RFC3339>]
   record | correct                              Read one MCP arguments object from stdin
@@ -89,6 +91,9 @@ fn parse_forget<'a>(
             "--dry-run" => dry_run = true,
             "--reason" => {
                 let value = iter.next().ok_or("--reason requires text")?;
+                if matches!(*value, "--chain" | "--dry-run" | "--reason") {
+                    return Err("--reason requires text, not another flag".into());
+                }
                 reason = Some(*value);
             }
             _ => return Err(USAGE.into()),
@@ -143,13 +148,26 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
         ["dream-lock", "--ttl", secs] => {
             return workspace::dream_lock(&dir, &local_actor(&dir)?, Some(secs.parse()?));
         }
+        ["dream-lock", "--renew", token] => {
+            local_actor(&dir)?;
+            return workspace::dream_lock_renew(&dir, token, None);
+        }
+        ["dream-lock", "--renew", token, "--ttl", secs] => {
+            local_actor(&dir)?;
+            return workspace::dream_lock_renew(&dir, token, Some(secs.parse()?));
+        }
         ["dream-unlock", "--force"] => {
             local_actor(&dir)?;
-            return workspace::dream_unlock(&dir, None, true);
+            return workspace::dream_unlock(&dir, None, true, false);
+        }
+        ["dream-unlock", "--force", "--allow-active"]
+        | ["dream-unlock", "--allow-active", "--force"] => {
+            local_actor(&dir)?;
+            return workspace::dream_unlock(&dir, None, true, true);
         }
         ["dream-unlock", token] => {
             local_actor(&dir)?;
-            return workspace::dream_unlock(&dir, Some(token), false);
+            return workspace::dream_unlock(&dir, Some(token), false, false);
         }
         _ => (),
     }
@@ -161,6 +179,7 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
         .into());
     }
     if writable {
+        store::ensure_forget_meta(&db)?;
         store::enable_wal(&db)?;
     }
     let value = match args {

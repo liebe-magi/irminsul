@@ -793,6 +793,14 @@ fn dreaming_lock_blocks_concurrent_runs_and_stats_counts_wiki_states() {
     let dir = root.path().join("tree");
     let cmd = |args: &[&str]| cli(&dir, args, None).unwrap();
 
+    // TTL の範囲外（0・負数・極端な巨大値）はパニックせずエラーになる。
+    for bad_ttl in ["0", "-1", "604801", "10000000000000"] {
+        assert!(
+            cli(&dir, &["dream-lock", "--ttl", bad_ttl], None).is_err(),
+            "ttl {bad_ttl} must be rejected"
+        );
+    }
+
     let lock = cmd(&["dream-lock"]);
     let token = lock["token"].as_str().unwrap();
     let conflict_err = cli(&dir, &["dream-lock"], None).unwrap_err();
@@ -801,22 +809,92 @@ fn dreaming_lock_blocks_concurrent_runs_and_stats_counts_wiki_states() {
         !conflict_err.contains(token),
         "lock conflict error must not leak token: {conflict_err}"
     );
+    // --renew で期限を延長でき、誤トークンは拒否される。
+    let renewed = cmd(&["dream-lock", "--renew", token, "--ttl", "3600"]);
+    assert_eq!(renewed["renewed"], true);
+    assert_eq!(
+        cli(&dir, &["dream-lock", "--renew", "wrong-token"], None).unwrap_err(),
+        "version_conflict"
+    );
     assert_eq!(
         cli(&dir, &["dream-unlock", "wrong-token"], None).unwrap_err(),
         "version_conflict"
     );
-    assert_eq!(cmd(&["dream-unlock", token])["unlocked"], true);
+    // 有効期限内のロックに対する素の --force は拒否される。
+    assert!(
+        cli(&dir, &["dream-unlock", "--force"], None)
+            .unwrap_err()
+            .contains("dreaming_lock_active")
+    );
+    // --force --allow-active で緊急解放できる。
+    let forced_active = cmd(&["dream-unlock", "--force", "--allow-active"]);
+    assert_eq!(forced_active["unlocked"], true);
+    assert_eq!(forced_active["forced_active"], true);
     assert_eq!(cmd(&["dream-unlock", token])["unlocked"], false);
 
-    // 失効済みロック（--ttl 0）は次回 dream-lock で自動回収できる。
-    let expired = cmd(&["dream-lock", "--ttl", "0"]);
+    // 失効済みロック（過去 expires_at）は次回 dream-lock で回収され、reclaimed 情報が返る。
+    let lock_path = dir.join("dreaming/lock.json");
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .unwrap();
+        write!(
+            f,
+            r#"{{"token":"old-tok","actor":"prev-agent","pid":1,"acquired_at":"2020-01-01T00:00:00Z","expires_at":"2020-01-01T00:30:00Z"}}"#
+        )
+        .unwrap();
+    }
     let reacquired = cmd(&["dream-lock"]);
-    assert_ne!(reacquired["token"], expired["token"]);
+    assert_eq!(reacquired["reclaimed"], true);
+    assert_eq!(reacquired["previous_actor"], "prev-agent");
+    cmd(&["dream-unlock", reacquired["token"].as_str().unwrap()]);
 
-    // 強制解放も機能し、対象保持者の情報を返す。
-    let forced = cmd(&["dream-unlock", "--force"]);
-    assert_eq!(forced["unlocked"], true);
-    assert_eq!(forced["forced"], true);
+    // 旧形式（expires_at なしの過去 acquired_at）も既定 TTL から失効推定して回収できる。
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .unwrap();
+        write!(
+            f,
+            r#"{{"token":"legacy-tok","actor":"legacy-agent","pid":1,"acquired_at":"2020-01-01T00:00:00Z"}}"#
+        )
+        .unwrap();
+    }
+    let reclaimed_legacy = cmd(&["dream-lock"]);
+    assert_eq!(reclaimed_legacy["reclaimed"], true);
+    assert_eq!(reclaimed_legacy["previous_actor"], "legacy-agent");
+    cmd(&["dream-unlock", reclaimed_legacy["token"].as_str().unwrap()]);
+
+    // 破損したロックファイルは dream-unlock --force で回収できる。
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .unwrap();
+        write!(f, "not-json").unwrap();
+    }
+    assert!(
+        cli(&dir, &["dream-lock"], None)
+            .unwrap_err()
+            .contains("corrupted")
+    );
+    let recovered = cmd(&["dream-unlock", "--force"]);
+    assert_eq!(recovered["unlocked"], true);
+    assert_eq!(recovered["corrupted"], true);
 
     // stats の wiki 集計（missing / current / partial / pending_review / stale）と楽観ロックを確認する。
     let file = dir.join("sources/gear.md");
@@ -956,10 +1034,20 @@ fn forget_physically_deletes_memory_blocks_reimport_and_keeps_dream_paging_worki
     let edited = cli(&dir, &["correct"], Some(&edit)).unwrap();
     let second_id = edited["new"]["id"].as_str().unwrap().to_owned();
 
+    // 生存中の別レコード（public_rec）も同一トピックに用意し、忘却対象と混在した Wiki を作る。
+    let mut public_req = record();
+    public_req["topic"] = json!("secret-topic");
+    public_req["aliases"] = json!([]);
+    public_req["fact"]["text"] = json!("公開できる備考");
+    let public_rec = cli(&dir, &["record"], Some(&public_req)).unwrap();
+
     let page = json!({
         "topic": "secret-topic",
         "markdown": format!("# 秘密まとめ\n{secret_word}"),
-        "sources": [{"id": second_id, "version": 1}]
+        "sources": [
+            {"id": second_id, "version": 1},
+            {"id": public_rec["id"], "version": 1}
+        ]
     });
     cli(&dir, &["wiki-publish"], Some(&page)).unwrap();
     // 一度 dream_runs に記録しておく（forget 時の FK 整合も検証する）。
@@ -970,6 +1058,9 @@ fn forget_physically_deletes_memory_blocks_reimport_and_keeps_dream_paging_worki
         &changes["through"].to_string(),
     ]);
 
+    // --reason に別フラグを誤指定した場合は拒否する。
+    assert!(cli(&dir, &["forget", &second_id, "--reason", "--chain"], None).is_err());
+
     // --dry-run で削除せずに対象・残存チェーン件数・Wiki 影響をプレビューできる。
     let preview_single = cmd(&["forget", &second_id, "--dry-run"]);
     assert_eq!(preview_single["dry_run"], true);
@@ -979,7 +1070,7 @@ fn forget_physically_deletes_memory_blocks_reimport_and_keeps_dream_paging_worki
         preview_single["unpublished_wiki_topics"],
         json!(["secret-topic"])
     );
-    assert_eq!(cmd(&["stats"])["records"], 2);
+    assert_eq!(cmd(&["stats"])["records"], 3);
 
     // 系列全体を物理削除する（フラグ順不同でも受け付ける）。
     let forgotten = cmd(&[
@@ -997,13 +1088,9 @@ fn forget_physically_deletes_memory_blocks_reimport_and_keeps_dream_paging_worki
         forgotten["unpublished_wiki_topics"],
         json!(["secret-topic"])
     );
-    assert_eq!(
-        forgotten["adjusted_dream_runs"].as_array().unwrap().len(),
-        1
-    );
-    assert!(forgotten["not_deleted"].as_array().unwrap().len() >= 4);
+    assert!(forgotten["not_deleted"].as_array().unwrap().len() >= 5);
 
-    // wiki_sources にも孤立行が残らない。
+    // wiki_sources にも孤立行が残らず、忘却した Wiki 本文の単純再登録も forgotten_claim で阻止される。
     {
         let conn = Connection::open(dir.join("irminsul.sqlite3")).unwrap();
         let ws_count: i64 = conn
@@ -1011,6 +1098,23 @@ fn forget_physically_deletes_memory_blocks_reimport_and_keeps_dream_paging_worki
             .unwrap();
         assert_eq!(ws_count, 0);
     }
+    let republish_forgotten_wiki = json!({
+        "topic": "secret-topic",
+        "markdown": format!("# 秘密まとめ\n{secret_word}"),
+        "sources": [{"id": public_rec["id"], "version": 1}]
+    });
+    assert_eq!(
+        cli(&dir, &["wiki-publish"], Some(&republish_forgotten_wiki)).unwrap_err(),
+        "forgotten_claim"
+    );
+
+    // 検証用の生存レコード（public_rec）も別トピック汚染を避けるため忘却してから全痕跡検査を行う。
+    cmd(&[
+        "forget",
+        public_rec["id"].as_str().unwrap(),
+        "--reason",
+        "検証後片付け",
+    ]);
 
     // 通常・履歴・FTS・Wiki のいずれにも残らず、DB 本体および -wal/-shm 生バイトにも痕跡が残らない。
     assert_eq!(cmd(&["search", secret_word])["records"], json!([]));
@@ -1082,6 +1186,36 @@ fn forget_physically_deletes_memory_blocks_reimport_and_keeps_dream_paging_worki
         cli(&dir, &["correct"], Some(&bypass)).unwrap_err(),
         "forgotten_claim"
     );
+    // Change によるバイパスも阻止される（valid_from が一致する時点で切替試行）。
+    let mut decoy_before = record();
+    decoy_before["topic"] = json!("secret-topic");
+    decoy_before["aliases"] = json!([]);
+    decoy_before["valid_from"] = json!("2024-01-01T00:00:00Z");
+    decoy_before["fact"]["text"] = json!("切替前のメモ");
+    let decoy_before_saved = cli(&dir, &["record"], Some(&decoy_before)).unwrap();
+    let bypass_change = json!({
+        "request_id": Uuid::new_v4(),
+        "id": decoy_before_saved["id"],
+        "version": 1,
+        "reason": "Change バイパス試行",
+        "revision": {"change": {
+            "at": "2025-01-01T00:00:00Z",
+            "replacement": {
+                "text": secret_word,
+                "source": {"kind": "statement", "reference": "別経路2"}
+            }
+        }}
+    });
+    assert_eq!(
+        cli(&dir, &["correct"], Some(&bypass_change)).unwrap_err(),
+        "forgotten_claim"
+    );
+    cmd(&[
+        "forget",
+        decoy_before_saved["id"].as_str().unwrap(),
+        "--reason",
+        "検証後片付け",
+    ]);
 
     // 同じトピック・本文でも別の時点（valid_from が異なる）の新しい主張は過剰ブロックしない。
     let mut different_time = record();
@@ -1169,4 +1303,12 @@ fn schema_four_restore_upgrades_copy_to_schema_five_without_touching_source_jour
     assert_eq!(cli(root.path(), &["check"], None).unwrap()["schema"], 4);
     assert_eq!(cli(&v5, &["check", "--full"], None).unwrap()["schema"], 5);
     assert_eq!(cli(&v5, &["stats"], None).unwrap()["records"], 1);
+    // 復元先 v5 DB で初回 forget（ソルト生成＋物理削除＋VACUUM）が正常に動作することまで確認する。
+    let id = cli(&v5, &["inspect", "camera-a"], None).unwrap()["records"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let forgotten = cli(&v5, &["forget", &id, "--reason", "v5移行後検証"], None).unwrap();
+    assert_eq!(forgotten["compacted"], true);
+    assert_eq!(cli(&v5, &["stats"], None).unwrap()["records"], 0);
 }

@@ -268,7 +268,7 @@ fn failed_replacement_rolls_back_and_retraction_keeps_history() {
     assert_eq!(history[0]["revisions"][0]["kind"], "retract");
     assert_eq!(history[0]["revisions"][1]["kind"], "restore");
 
-    // 現行記録への restore や、correct で後続記録ができた旧記録への restore は拒否する。
+    // 現行記録への restore は not_withdrawn、correct で後続記録ができた旧記録への restore は has_successor で区別する。
     let invalid_restore = json!({"request_id":Uuid::new_v4(),"id":id,"version":3,"reason":"重複復帰",
         "revision":{"restore":{"source":{"kind":"observation","reference":"実測#3"}}}});
     assert!(matches!(
@@ -277,7 +277,7 @@ fn failed_replacement_rolls_back_and_retraction_keeps_history() {
             "b",
             serde_json::from_value(invalid_restore).unwrap()
         ),
-        Err(store::Error::Conflict)
+        Err(store::Error::NotWithdrawn)
     ));
     let mut replace = correction(&id);
     replace["version"] = json!(3);
@@ -290,8 +290,60 @@ fn failed_replacement_rolls_back_and_retraction_keeps_history() {
             "a",
             serde_json::from_value(restore_replaced).unwrap()
         ),
-        Err(store::Error::Conflict)
+        Err(store::Error::HasSuccessor)
     ));
+
+    // 期間終了済み（valid_until あり）の記録を誤撤回→restore すると valid_until を保ったまま ended で復帰し、
+    // 過去の at 照会に復活する（通常照会の現行記録には出ない）。
+    let owned = save(&mut db, record("所有中")).unwrap();
+    store::correct(
+        &mut db,
+        "a",
+        serde_json::from_value(json!({
+            "request_id": Uuid::new_v4(), "id": owned["id"], "version": 1, "reason": "売却",
+            "revision": {"change": {"at": JUNE, "replacement": fact("売却済み", "会話C")}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // 独立に作成した終了済み記録（後続記録なし）で誤撤回→restore の valid_until 維持を検証する。
+    let past_only = save(&mut db, record("仮の所有")).unwrap();
+    db.execute(
+        "UPDATE memories SET valid_until=?1 WHERE id=?2",
+        rusqlite::params![JUNE, past_only["id"].as_str().unwrap()],
+    )
+    .unwrap();
+    store::correct(
+        &mut db,
+        "a",
+        serde_json::from_value(json!({
+            "request_id": Uuid::new_v4(), "id": past_only["id"], "version": 1, "reason": "誤撤回",
+            "revision": {"retract": {"source": {"kind": "statement", "reference": "会話D"}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        get(&db, json!({"key": past_only["id"], "at": MAY})),
+        json!([])
+    );
+    let restored_ended = store::correct(
+        &mut db,
+        "a",
+        serde_json::from_value(json!({
+            "request_id": Uuid::new_v4(), "id": past_only["id"], "version": 2, "reason": "誤撤回取消",
+            "revision": {"restore": {"source": {"kind": "statement", "reference": "会話E"}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restored_ended["old"]["status"], "ended");
+    assert_eq!(restored_ended["old"]["valid_until"], JUNE);
+    assert_eq!(get(&db, json!({"key": past_only["id"]})), json!([]));
+    assert_eq!(
+        get(&db, json!({"key": past_only["id"], "at": MAY}))[0]["status"],
+        "current"
+    );
 }
 
 #[test]
@@ -428,20 +480,26 @@ fn future_occurred_at_is_scheduled_and_interval_takes_precedence_over_occurred_a
     let mut db = Connection::open_in_memory().unwrap();
     store::migrate(&mut db).unwrap();
 
-    // 未来の occurred_at は occurred ではなく scheduled になる。
+    // 未来の occurred_at は occurred ではなく scheduled になり、通常照会でも scheduled で返る。
     let mut future = record("点検予定");
     future["valid_from"] = Value::Null;
     future["fact"]["occurred_at"] = json!("2099-05-03T12:00:00+09:00");
     let saved_future = save(&mut db, future).unwrap();
     assert_eq!(saved_future["status"], "scheduled");
     assert_eq!(saved_future["temporal_kind"], "occurrence");
+    let fetched_future = get(&db, json!({"key": saved_future["id"]}));
+    assert_eq!(fetched_future[0]["status"], "scheduled");
+    assert_eq!(fetched_future[0]["temporal_kind"], "occurrence");
 
-    // valid_from と occurred_at の両方がある場合は interval が優先される。
+    // valid_from と occurred_at の両方がある場合は通常照会・at 照会ともに interval が優先される。
     let mut both = record("購入時から所有");
     both["fact"]["occurred_at"] = json!(APRIL);
     let saved_both = save(&mut db, both).unwrap();
     assert_eq!(saved_both["status"], "current");
     assert_eq!(saved_both["temporal_kind"], "interval");
+    let at_both = get(&db, json!({"key": saved_both["id"], "at": APRIL}));
+    assert_eq!(at_both[0]["time_match"], "interval");
+    assert_eq!(at_both[0]["temporal_kind"], "interval");
 
     // correct の old にも temporal_kind が返る。
     let edited = store::correct(
@@ -531,4 +589,40 @@ async fn http_server_enables_wal_on_file_database() {
         .query_row("PRAGMA journal_mode", [], |r| r.get(0))
         .unwrap();
     assert_eq!(mode.to_ascii_lowercase(), "wal");
+}
+
+#[tokio::test]
+async fn http_server_refuses_older_schema_without_enabling_wal_and_repairs_missing_forget_meta() {
+    let dir = tempfile::tempdir().unwrap();
+    let old_path = dir.path().join("old.sqlite3");
+    let db = Connection::open(&old_path).unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    drop(db);
+    assert!(app(Connection::open(&old_path).unwrap(), vec![agent("a")]).is_err());
+    let check = Connection::open(&old_path).unwrap();
+    let mode: String = check
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode.to_ascii_lowercase(), "delete");
+    assert!(!dir.path().join("old.sqlite3-wal").exists());
+
+    // 中間コミット相当の forget_meta 欠損 v5 DB でも prepare が冪等に修復して動作する。
+    let legacy_v5 = dir.path().join("v5.sqlite3");
+    let mut db = Connection::open(&legacy_v5).unwrap();
+    store::migrate(&mut db).unwrap();
+    db.execute_batch("DROP TABLE forget_meta;").unwrap();
+    drop(db);
+    let repaired = prepare(Connection::open(&legacy_v5).unwrap()).unwrap();
+    let mut guard = repaired.lock().unwrap();
+    let saved = save(&mut guard, record("修復テスト")).unwrap();
+    let forgotten = store::forget(
+        &mut guard,
+        "local",
+        saved["id"].as_str().unwrap().parse().unwrap(),
+        false,
+        false,
+        Some("検証"),
+    )
+    .unwrap();
+    assert_eq!(forgotten["forgotten_ids"].as_array().unwrap().len(), 1);
 }

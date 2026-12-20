@@ -5,7 +5,7 @@ description: Irminsul のデータディレクトリで Dreaming を実行する
 
 # 世界樹の整理
 
-作業対象のディレクトリで `irminsul check` と `irminsul stats` を実行する。整合性に問題があれば変更を止める。点検だけの依頼では記録・ファイル・完了位置を変更しない。変更作業を始める前に `irminsul dream-lock` で任意協力ロック（Dreaming 同士の重複防止。日常の MCP 書き込みは止めない）を取得し、`irminsul backup` を実行する。原本や作業ファイルはバックアップに含まれない。作業を終えたら（途中中断を含む）取得したトークンで `irminsul dream-unlock <token>` を実行する。
+作業対象のディレクトリで `irminsul check` と `irminsul stats` を実行する。整合性に問題があれば変更を止める。点検だけの依頼では記録・ファイル・完了位置を変更しない。変更作業を始める前に `irminsul dream-lock` で任意協力ロック（既定 TTL 1800 秒、Dreaming 同士の重複防止。日常の MCP 書き込みは止めない）を取得し、`irminsul backup` を実行する。作業が 30 分を超える見込みなら `irminsul dream-lock --renew <token>` で延長する。原本や作業ファイルはバックアップに含まれない。作業を終えたら（途中中断を含む）取得したトークンで `irminsul dream-unlock <token>` を実行する（有効期限内のロックは素の `--force` では外せない）。
 
 ## 対象を絞る
 
@@ -31,7 +31,7 @@ description: Irminsul のデータディレクトリで Dreaming を実行する
 
 ## 記憶の反映
 
-依頼範囲で根拠が明確な変更を行う。直接の SQL 更新や物理削除は行わない。
+依頼範囲で根拠が明確な変更を行う。直接の SQL 更新や無断での物理削除は行わない。本人の明示的な依頼で `irminsul forget` を使う場合は不可逆（`restore` で復旧不可）であるため、必ず事前に `irminsul backup` と `--dry-run` で影響を確認し、`--reason` に忘却対象の本文や固有名詞を書かない。
 
 `irminsul record` と `irminsul correct` は標準入力から JSON を1件ずつ受け取る。以下は架空の機材ノートの例。実行時は本文・日時・出典を実際の根拠に合わせ、`source.document` に照合した資料の ID と版を入れる。`request_id` は操作ごとに新しい UUID を生成し、再送時だけ同じ ID と入力を使う。
 

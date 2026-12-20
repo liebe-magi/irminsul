@@ -45,7 +45,13 @@ pub fn publish(db: &mut Connection, actor: &str, page: Page) -> Result<Value> {
             .optional()?;
         let matched = match (expected.as_str(), current.as_deref()) {
             ("", None) => true,
-            (exp, Some(cur)) => exp == cur,
+            (exp, Some(cur)) => {
+                let normalized_exp = exp
+                    .parse::<chrono::DateTime<Utc>>()
+                    .map(timestamp)
+                    .unwrap_or_else(|_| exp.to_owned());
+                normalized_exp == cur
+            }
             _ => false,
         };
         if !matched {
@@ -54,6 +60,7 @@ pub fn publish(db: &mut Connection, actor: &str, page: Page) -> Result<Value> {
     }
     let now = timestamp(Utc::now());
     let searchable = normalize(&format!("{}\n{}", page.markdown, page.questions.join("\n")));
+    crate::store::check_wiki_not_forgotten(&tx, &topic, &searchable)?;
     tx.execute("DELETE FROM wiki_pages WHERE topic=?1", [&topic])?;
     tx.execute(
         "INSERT INTO wiki_pages(topic,markdown,questions,searchable,published_at,published_by)
