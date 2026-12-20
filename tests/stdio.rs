@@ -33,6 +33,11 @@ impl Client {
         assert!(init["capabilities"]["tools"].is_object());
         assert_eq!(init["serverInfo"]["name"], "irminsul");
         assert_eq!(init["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
+        let instructions = init["instructions"].as_str().unwrap_or("");
+        assert!(
+            instructions.contains("自律的に記録") && instructions.contains("短く報告"),
+            "MCP instructions must guide proactive accumulation and short reporting: {instructions}"
+        );
         client.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
         client
     }
@@ -143,6 +148,10 @@ fn stdio_serves_the_local_skill_and_only_its_public_resource() {
     let read = client.request(5, "resources/read", json!({"uri":uri}));
     assert_eq!(read["contents"][0]["text"], local);
     assert_eq!(read["contents"][0]["mimeType"], "text/markdown");
+    assert!(
+        local.contains("自律的に") && local.contains("事後報告"),
+        "bundled irminsul SKILL.md must document proactive recording and post-record reporting"
+    );
     client.close();
 }
 

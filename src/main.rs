@@ -90,7 +90,7 @@ impl Akasha {
 #[tool_router]
 impl Akasha {
     #[tool(
-        description = "保存を許された一つの主張を出典付きで記録する。単発の発生・観測はfact.occurred_at、状態の開始はvalid_fromにRFC3339で指定する。再送時は同じrequest_idで同じ入力を送る。"
+        description = "利用者の新しい事実・状態変化・判断理由・重要な一次観測を出典付きで記録する（明示依頼だけでなく会話中の自律蓄積にも使う。成功後に記録内容を短く報告する）。単発の発生・観測はfact.occurred_at、状態の開始はvalid_fromにRFC3339で指定する。再送時は同じrequest_idで同じ入力を送る。"
     )]
     async fn memory_record(&self, Parameters(req): Parameters<Record>) -> CallToolResult {
         self.execute(move |db, actor| store::record(db, actor, req))
