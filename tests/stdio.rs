@@ -98,6 +98,18 @@ fn two_stdio_processes_require_config_and_share_committed_records() {
             .any(|t| t["name"].as_str().unwrap_or("").contains("forget")),
         "MCP tools must never expose forget"
     );
+    for tool in &tools {
+        let name = tool["name"].as_str().unwrap();
+        let ann = &tool["annotations"];
+        let expected_read_only = matches!(name, "memory_get" | "memory_search");
+        assert_eq!(
+            ann["readOnlyHint"], expected_read_only,
+            "{name} readOnlyHint mismatch: {ann}"
+        );
+        assert_eq!(ann["destructiveHint"], false, "{name}: {ann}");
+        assert_eq!(ann["idempotentHint"], true, "{name}: {ann}");
+        assert_eq!(ann["openWorldHint"], false, "{name}: {ann}");
+    }
     let created = a.request(
         3,
         "tools/call",
