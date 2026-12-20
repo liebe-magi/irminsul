@@ -107,7 +107,8 @@ description: Irminsul（世界樹）で利用者の過去の出来事、所有�
 ```
 
 **撤回の復帰（`restore`）**　誤って撤回した記録（同じ訂正系列上で後続記録 `previous_id` を持たない撤回済み記録のみ）を、元の `valid_from`・`valid_until` と同じ履歴系列を保ったまま復帰させる。履歴で最新の `version` を確認して指定する。
-- エラーの優先順位と対処：`version_conflict`（版ずれ）は再取得して確認する。`not_withdrawn`（未撤回）・`has_successor`（後続記録あり。後続が撤回済みでも拒否される）・`already_withdrawn`（撤回済み記録への非 `restore` 操作）・`forgotten_claim`（忘却済み主張）は再試行せず履歴を確認する。
+- エラーの優先順位と対処：`version_conflict`（版ずれ）は再取得して確認する。`not_withdrawn`（未撤回）・`has_successor`（後続記録あり。後続が撤回済みでも拒否される）・`already_withdrawn`（撤回済み記録への非 `restore` 操作）・`forgotten_claim`（忘却済み主張）・`missing_claim_salt`（ソルト欠損による保護停止）は再試行せず履歴や DB 状態を確認する。
+- 末端の後継を単体 `forget` した場合は後続がなくなるため復帰可能になるが、中間の後継を単体 `forget` した場合は孫記録が `previous_id` を引き継ぐため引き続き `has_successor` で拒否される。
 - 過去 `valid_until` を持つ記録は復帰しても `status: "ended"` となり通常検索には出ず、過去時点の `at` 照会でのみ見える。同一トピックの別系列（独立記録）とは別扱いであり、復帰時に独立記録と重複して並ぶことがある。復帰しても引用元の Wiki は自動で再公開されず `stale` のまま残る。
 
 ```json

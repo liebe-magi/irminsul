@@ -298,7 +298,13 @@ pub fn open(path: &Path, writable: bool) -> Result<Connection, SetupError> {
     Ok(db)
 }
 
-fn verify(db: &Connection) -> Result<(i64, bool), SetupError> {
+struct VerifyInfo {
+    schema: i64,
+    forget_meta_missing: bool,
+    claim_salt_missing: bool,
+}
+
+fn verify(db: &Connection) -> Result<VerifyInfo, SetupError> {
     let version = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
     if !(1..=store::SCHEMA).contains(&version) {
         return Err(store::Error::Schema.into());
@@ -355,6 +361,7 @@ fn verify(db: &Connection) -> Result<(i64, bool), SetupError> {
         }
     }
     let mut forget_meta_missing = false;
+    let mut claim_salt_missing = false;
     if version >= 5 {
         db.prepare(
             "SELECT memory_id, chain_id, forgotten_at, forgotten_by, reason FROM forgotten_records LIMIT 0",
@@ -363,18 +370,36 @@ fn verify(db: &Connection) -> Result<(i64, bool), SetupError> {
         let has_meta = db
             .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='forget_meta'")?
             .exists([])?;
+        let has_claims = db
+            .prepare("SELECT 1 FROM forgotten_claims LIMIT 1")?
+            .exists([])?;
         if has_meta {
             db.prepare("SELECT key, value FROM forget_meta LIMIT 0")?;
+            if has_claims {
+                let has_salt = db
+                    .prepare("SELECT 1 FROM forget_meta WHERE key='claim_salt'")?
+                    .exists([])?;
+                if !has_salt {
+                    claim_salt_missing = true;
+                }
+            }
         } else {
             // 中間開発版の v5 DB でも check / backup / restore が止まらないよう欠損を記録して通す。
             forget_meta_missing = true;
+            if has_claims {
+                claim_salt_missing = true;
+            }
         }
     }
     let result: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if result != "ok" || db.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err("database integrity check failed".into());
     }
-    Ok((version, forget_meta_missing))
+    Ok(VerifyInfo {
+        schema: version,
+        forget_meta_missing,
+        claim_salt_missing,
+    })
 }
 
 pub fn read_private_file(path: &Path) -> Result<Vec<u8>, SetupError> {
@@ -419,17 +444,20 @@ fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
 }
 
 pub fn check(db: &Connection, full: bool) -> Result<Value, SetupError> {
-    let (schema, forget_meta_missing) = verify(db)?;
+    let info = verify(db)?;
     if full {
         let scratch = tempfile::tempdir()?;
         let path = scratch.path().canonicalize()?.join("check.sqlite3");
         db.backup(MAIN_DB, &path, rusqlite::backup::NO_PROGRESS)?;
         let copy = open(&path, true)?;
-        verify_fts(&copy, schema)?;
+        verify_fts(&copy, info.schema)?;
     }
-    let mut out = json!({"integrity":"ok","schema":schema,"fts_verified":full});
-    if forget_meta_missing {
+    let mut out = json!({"integrity":"ok","schema":info.schema,"fts_verified":full});
+    if info.forget_meta_missing {
         out["forget_meta_missing"] = json!(true);
+    }
+    if info.claim_salt_missing {
+        out["claim_salt_missing"] = json!(true);
     }
     Ok(out)
 }
@@ -467,8 +495,8 @@ fn snapshot(db: &Connection, target: &Path, upgrade: bool) -> Result<(), SetupEr
     if upgrade {
         store::migrate(&mut copy)?;
     }
-    let (version, _) = verify(&copy)?;
-    verify_fts(&copy, version)?;
+    let info = verify(&copy)?;
+    verify_fts(&copy, info.schema)?;
     // 複製先を単一ファイルとして公開できるよう WAL を集約して解除し、成否を確認する。
     let (busy, _, _): (i64, i64, i64) =
         copy.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {

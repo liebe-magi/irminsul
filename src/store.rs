@@ -765,7 +765,11 @@ pub fn forget(
     }
 
     let reason = reason.expect("validated non-empty reason");
-    let salt = ensure_claim_salt(&tx)?;
+    // 既存の忘却ハッシュがあるのにソルトが欠損している場合は、新規ソルトを無言発行せず fail-closed で停止する。
+    let salt = match require_salt_if_forgotten(&tx)? {
+        Some(existing) => existing,
+        None => ensure_claim_salt(&tx)?,
+    };
     // 生存レコードの引用が混ざる Wiki も本文混入防止のためページごと取り下げ、
     // 全体および markdown 単体のハッシュを forgotten_claims へ残す（ON DELETE CASCADE で wiki_sources も除去）。
     for topic in &unpublished_wiki {

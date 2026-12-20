@@ -467,6 +467,27 @@ fn restore_rules_cover_independent_records_chains_and_forgotten_claims() {
         ),
         Err(store::Error::HasSuccessor)
     ));
+    // 撤回済みの後続記録を単独 forget すれば、親を restore して復帰できる（(b) の回復経路）。
+    store::forget(
+        &mut db,
+        "local",
+        child_res["new"]["id"].as_str().unwrap().parse().unwrap(),
+        false,
+        false,
+        Some("撤回済み後続を忘却"),
+    )
+    .unwrap();
+    let restored_parent = store::correct(
+        &mut db,
+        "a",
+        serde_json::from_value(json!({
+            "request_id": Uuid::new_v4(), "id": parent["id"], "version": 2, "reason": "後続忘却後の親復帰",
+            "revision": {"restore": {"source": {"kind": "statement", "reference": "c4"}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restored_parent["old"]["status"], "current");
 
     // (c) 3連チェーン A -> B -> C で中間 B を単独 forget すると C.previous_id = A に付け替わるため
     // A の restore は依然 has_successor。さらに末尾 C を単独 forget すれば A を restore できる。
@@ -924,4 +945,23 @@ fn missing_claim_salt_fails_closed_and_migrate_preserves_existing_salt() {
         wiki::publish(&mut db, "local", serde_json::from_value(page).unwrap()),
         Err(store::Error::MissingSalt)
     ));
+
+    // forget も新規ソルトを無言発行せず missing_claim_salt で fail-closed する（forget_meta 欠損・行欠損とも）。
+    let alive_id = alive["id"].as_str().unwrap().parse().unwrap();
+    assert!(matches!(
+        store::forget(&mut db, "local", alive_id, false, false, Some("忘却試行")),
+        Err(store::Error::MissingSalt)
+    ));
+    store::ensure_forget_meta(&db).unwrap();
+    assert!(matches!(
+        store::forget(&mut db, "local", alive_id, false, false, Some("忘却試行2")),
+        Err(store::Error::MissingSalt)
+    ));
+    let meta_rows: i64 = db
+        .query_row("SELECT count(*) FROM forget_meta", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        meta_rows, 0,
+        "failed forget must not issue a new claim_salt"
+    );
 }

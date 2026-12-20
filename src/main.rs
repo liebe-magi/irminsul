@@ -114,7 +114,7 @@ impl Akasha {
     }
 
     #[tool(
-        description = "読んだ版を指定して誤りの訂正、状況変化、撤回、誤撤回の復帰を反映する。version_conflict時は再取得して判断し、already_withdrawn・not_withdrawn・has_successor・forgotten_claim時は再試行せず履歴を確認する。"
+        description = "読んだ版を指定して誤りの訂正、状況変化、撤回、誤撤回の復帰を反映する。version_conflict時は再取得して判断し、already_withdrawn・not_withdrawn・has_successor・forgotten_claim・missing_claim_salt時は再試行せず履歴やDB状態を確認する。"
     )]
     async fn memory_correct(&self, Parameters(req): Parameters<Correct>) -> CallToolResult {
         self.execute(move |db, actor| store::correct(db, actor, req))

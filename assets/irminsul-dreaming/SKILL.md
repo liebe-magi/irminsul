@@ -5,7 +5,7 @@ description: Irminsul のデータディレクトリで Dreaming を実行する
 
 # 世界樹の整理
 
-作業対象のディレクトリで `irminsul check` と `irminsul stats` を実行する。整合性に問題があれば変更を止める。点検だけの依頼では記録・ファイル・完了位置を変更しない。変更作業を始める前に `irminsul dream-lock` で任意協力ロック（既定 TTL 1800 秒、Dreaming 同士の重複防止。日常の MCP 書き込みは止めない）を取得し、`irminsul backup` を実行する。応答に `reclaimed: true` が含まれた場合は前任者の作業結果と差分を突き合わせる。作業が 30 分を超える見込みなら `irminsul dream-lock --renew <token>` で延長する（`Active` なロックのみ、取得から最大 24 時間まで）。`--renew` や `dream-unlock` が `version_conflict`・`dreaming_lock_expired` を返した場合はロック喪失とみなして作業を止め、再取得して差分を確認し直す。原本や作業ファイルはバックアップに含まれない。作業を終えたら（途中中断を含む）取得したトークンで `irminsul dream-unlock <token>` を実行する（有効期限内のロックは素の `--force` では外せない）。
+作業対象のディレクトリで `irminsul check` と `irminsul stats` を実行する。整合性に問題があれば変更を止める。点検だけの依頼では記録・ファイル・完了位置を変更しない。変更作業を始める前に `irminsul dream-lock` で任意協力ロック（既定 TTL 1800 秒、Dreaming 同士の重複防止。日常の MCP 書き込みは止めない）を取得し、`irminsul backup` を実行する。応答に `reclaimed: true` が含まれた場合は前任者の作業結果と差分を突き合わせる。作業が 30 分を超える見込みなら `irminsul dream-lock --renew <token>` で延長する（`Active` なロックのみ、取得から最大 24 時間まで）。`--renew` や `dream-unlock` が `version_conflict`・`dreaming_lock_expired` を返した場合はロック喪失とみなして作業を止め、再取得して差分を確認し直す。原本や作業ファイルはバックアップに含まれない。作業を終えたら（途中中断を含む）取得したトークンで `irminsul dream-unlock <token>` を実行する（有効期限内のロックは素の `--force` では外せない。`--force --allow-active` は保持者の停止を確認できた緊急時のみ使用する）。
 
 ## 対象を絞る
 

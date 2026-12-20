@@ -1524,6 +1524,32 @@ fn missing_forget_meta_can_be_checked_backed_up_and_repaired_via_restore() {
         cli(&repaired, &["wiki-publish"], Some(&republish)).unwrap_err(),
         "forgotten_claim"
     );
+
+    // 忘却履歴がある状態で claim_salt 行だけ欠損した場合、check は claim_salt_missing: true を返し、
+    // forget を含む全書き込みが missing_claim_salt で停止する。
+    {
+        let db = Connection::open(repaired.join("irminsul.sqlite3")).unwrap();
+        db.execute_batch("DELETE FROM forget_meta;").unwrap();
+    }
+    let broken_check = cli(&repaired, &["check"], None).unwrap();
+    assert_eq!(broken_check["integrity"], "ok");
+    assert!(broken_check.get("forget_meta_missing").is_none());
+    assert_eq!(broken_check["claim_salt_missing"], true);
+    assert_eq!(
+        cli(
+            &repaired,
+            &[
+                "forget",
+                extra_saved["id"].as_str().unwrap(),
+                "--reason",
+                "ソルト欠損時忘却試行",
+                "--yes",
+            ],
+            None,
+        )
+        .unwrap_err(),
+        "missing_claim_salt"
+    );
 }
 
 #[test]
@@ -1637,7 +1663,42 @@ fn dreaming_lock_serializes_concurrent_lock_renew_and_unlock() {
         );
     }
 
-    // 失効ロック回収と renew / unlock が同時競合しても破損・ゾンビ復活しないことを検証する。
+    // シナリオ (3): 同一の有効トークンに対する --renew と dream-unlock の同時競合でもゾンビ復活しない。
+    for _ in 0..6 {
+        let lock = cli(&dir, &["dream-lock", "--ttl", "60"], None).unwrap();
+        let tok = lock["token"].as_str().unwrap().to_owned();
+        let barrier = Arc::new(Barrier::new(2));
+        let h_renew = {
+            let dir = dir.clone();
+            let tok = tok.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                match cli(&dir, &["dream-lock", "--renew", &tok, "--ttl", "120"], None) {
+                    Ok(v) => assert_eq!(v["renewed"], true),
+                    Err(e) => assert_eq!(e, "not_found"),
+                }
+            })
+        };
+        let h_unlock = {
+            let dir = dir.clone();
+            let tok = tok.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                let res = cli(&dir, &["dream-unlock", &tok], None).unwrap();
+                assert_eq!(res["unlocked"], true);
+            })
+        };
+        h_renew.join().unwrap();
+        h_unlock.join().unwrap();
+        assert!(
+            !dir.join("dreaming/lock.json").exists(),
+            "renew racing with unlock must never revive a zombie lock"
+        );
+    }
+
+    // 失効ロック回収と renew / unlock が同時競合しても破損・ゾンビ復活・新ロック誤削除が起きないことを検証する。
     let lock_path = dir.join("dreaming/lock.json");
     for _ in 0..4 {
         {
@@ -1656,16 +1717,23 @@ fn dreaming_lock_serializes_concurrent_lock_renew_and_unlock() {
             .unwrap();
         }
         let barrier = Arc::new(Barrier::new(4));
+        let winner_token = Arc::new(std::sync::Mutex::new(None::<String>));
         let mut handles = Vec::new();
-        // 2スレッドが dream-lock で回収を試みる
+        // 2スレッドが dream-lock で回収を試みる（勝者は解放せずトークンを保持して後段で誤削除されていないことを検証）
         for _ in 0..2 {
             let dir = dir.clone();
             let barrier = barrier.clone();
+            let winner_token = winner_token.clone();
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
                 if let Ok(lock) = cli(&dir, &["dream-lock", "--ttl", "60"], None) {
                     let tok = lock["token"].as_str().unwrap().to_owned();
-                    let _ = cli(&dir, &["dream-unlock", &tok], None);
+                    let mut guard = winner_token.lock().unwrap();
+                    assert!(
+                        guard.is_none(),
+                        "at most one contender may hold the reclaimed lock"
+                    );
+                    *guard = Some(tok);
                 }
             }));
         }
@@ -1685,12 +1753,26 @@ fn dreaming_lock_serializes_concurrent_lock_renew_and_unlock() {
             let barrier = barrier.clone();
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
-                let _ = cli(&dir, &["dream-unlock", "expired-tok"], None);
+                match cli(&dir, &["dream-unlock", "expired-tok"], None) {
+                    Ok(v) => assert!(v["unlocked"].is_boolean()),
+                    Err(e) => assert_eq!(e, "version_conflict"),
+                }
             }));
         }
         for handle in handles {
             handle.join().unwrap();
         }
+        // 勝者の新ロックが旧トークンの unlock に誤削除されておらず、自身のトークンで解放できること。
+        let tok = winner_token
+            .lock()
+            .unwrap()
+            .take()
+            .expect("one contender must have acquired the lock");
+        let unlocked = cli(&dir, &["dream-unlock", &tok], None).unwrap();
+        assert_eq!(
+            unlocked["unlocked"], true,
+            "winner's newly acquired lock must not be deleted by stale unlock"
+        );
         // 後続で通常通りロック取得・解放できる（破損・ゾンビなし）
         let check_lock = cli(&dir, &["dream-lock", "--ttl", "60"], None).unwrap();
         cli(
