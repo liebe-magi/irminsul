@@ -90,7 +90,13 @@ impl Akasha {
 #[tool_router]
 impl Akasha {
     #[tool(
-        description = "利用者の新しい事実・状態変化・判断理由・重要な一次観測を出典付きで記録する（明示依頼だけでなく会話中の自律蓄積にも使う。成功後に記録内容を短く報告する）。単発の発生・観測はfact.occurred_at、状態の開始はvalid_fromにRFC3339で指定する。再送時は同じrequest_idで同じ入力を送る。"
+        description = "利用者の新しい事実・状態変化・判断理由・重要な一次観測を出典付きで記録する（明示依頼だけでなく会話中の自律蓄積にも使う。成功後に記録内容を短く報告する）。単発の発生・観測はfact.occurred_at、状態の開始はvalid_fromにRFC3339で指定する。再送時は同じrequest_idで同じ入力を送る。",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn memory_record(&self, Parameters(req): Parameters<Record>) -> CallToolResult {
         self.execute(move |db, actor| store::record(db, actor, req))
@@ -98,7 +104,13 @@ impl Akasha {
     }
 
     #[tool(
-        description = "記録・対象・別名・Wikiの部分一致検索。未反映記録・確認事項・pending_sourcesも読む。atは指定時点の状態と出来事、historyは撤回を含む申告履歴。"
+        description = "記録・対象・別名・Wikiの部分一致検索。未反映記録・確認事項・pending_sourcesも読む。atは指定時点の状態と出来事、historyは撤回を含む申告履歴。",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn memory_search(&self, Parameters(req): Parameters<Search>) -> CallToolResult {
         self.execute(move |db, _| store::lookup(db, Lookup::Search(req)))
@@ -106,7 +118,13 @@ impl Akasha {
     }
 
     #[tool(
-        description = "UUID・スラッグ・別名から原文と出典を取得する。通常は関連Wikiと未反映の記録も返す。pending_sourcesは新版未確認。history=trueで訂正経緯を確認する。"
+        description = "UUID・スラッグ・別名から原文と出典を取得する。通常は関連Wikiと未反映の記録も返す。pending_sourcesは新版未確認。history=trueで訂正経緯を確認する。",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn memory_get(&self, Parameters(req): Parameters<Get>) -> CallToolResult {
         self.execute(move |db, _| store::lookup(db, Lookup::Get(req)))
@@ -114,7 +132,13 @@ impl Akasha {
     }
 
     #[tool(
-        description = "読んだ版を指定して誤りの訂正、状況変化、撤回、誤撤回の復帰を反映する。version_conflict時は再取得して判断し、already_withdrawn・not_withdrawn・has_successor・forgotten_claim・missing_claim_salt時は再試行せず履歴やDB状態を確認する。"
+        description = "読んだ版を指定して誤りの訂正、状況変化、撤回、誤撤回の復帰を反映する。version_conflict時は再取得して判断し、already_withdrawn・not_withdrawn・has_successor・forgotten_claim・missing_claim_salt時は再試行せず履歴やDB状態を確認する。",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn memory_correct(&self, Parameters(req): Parameters<Correct>) -> CallToolResult {
         self.execute(move |db, actor| store::correct(db, actor, req))
