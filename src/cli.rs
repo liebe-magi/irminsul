@@ -1,4 +1,4 @@
-use crate::{SetupError, local_actor, sources, workspace};
+use crate::{SetupError, local_actor, skill, sources, workspace};
 use irminsul::{
     dreaming,
     model::{Get, Search},
@@ -9,12 +9,15 @@ use serde_json::Value;
 use std::{io, path::Path};
 
 pub const USAGE: &str = "\
-irminsul [--stdio | --http] <data-directory>   Start MCP (default: HTTP)
+irminsul [--stdio | --http [--listen <addr:port>]] <data-directory>   Start MCP (default: HTTP 127.0.0.1:8765)
 irminsul init <new-directory> <name>           Create a local stdio workspace
 irminsul restore <backup> <new-directory> <name>
+irminsul version                               Show server version, schema, and Skill hashes
+irminsul skill show [irminsul | dreaming]      Show embedded Skill Markdown and SHA-256
+irminsul skill check <file> [irminsul | dreaming]
 irminsul [--dir <data-directory>] <command>    Default: working directory
 
-  stats | check | backup
+  stats | check [--full] | backup [--output <path>]
   source-register <key>                         Register a file relative to sources/
   source-index [--verify]                       List latest versions and review status
   source-inspect <id>                           Show version history and linked memories
@@ -24,17 +27,27 @@ irminsul [--dir <data-directory>] <command>    Default: working directory
   wiki-index                                    List topics and page freshness
   wiki-publish                                  Read one Wiki page as JSON from stdin
   wiki-unpublish <topic>                        Remove only the published page
+  topic-rename <old> <new>                      Rename topic and keep old slug as alias
+  alias-remove <alias> <topic>                  Remove an alias from a topic
   changes --since-last-dream                    Up to 100 changes, no acknowledgement
   finish-dream <after> <through>                Mark the reviewed range complete
+  dream-lock [--ttl <seconds>]                  Acquire a cooperative Dreaming lock (1..604800s, default 1800s)
+  dream-lock --renew <token> [--ttl <seconds>]  Extend an existing Dreaming lock
+  dream-unlock <token> | --force [--allow-active]
+                                                Release the cooperative Dreaming lock
   inspect <key> [--history | --at <RFC3339>]
   search <query> [--history | --at <RFC3339>]
-  record | correct                              Read one MCP arguments object from stdin";
+  record | correct                              Read one MCP arguments object from stdin
+  forget <id> [--chain] [--dry-run] [--reason <text> --yes]
+                                                Irreversibly delete memory (run backup and --dry-run first; --yes required)";
 
 pub fn is_command(arg: &str) -> bool {
     matches!(
         arg,
         "init"
             | "restore"
+            | "version"
+            | "skill"
             | "--dir"
             | "stats"
             | "check"
@@ -48,13 +61,78 @@ pub fn is_command(arg: &str) -> bool {
             | "wiki-index"
             | "wiki-publish"
             | "wiki-unpublish"
+            | "topic-rename"
+            | "alias-remove"
             | "changes"
             | "finish-dream"
+            | "dream-lock"
+            | "dream-unlock"
             | "inspect"
             | "search"
             | "record"
             | "correct"
+            | "forget"
     )
+}
+
+const FORGET_FLAGS: &[&str] = &["--chain", "--dry-run", "--reason", "--yes"];
+
+fn parse_forget<'a>(
+    args: &'a [&'a str],
+) -> Result<(&'a str, bool, bool, Option<&'a str>), SetupError> {
+    let [id, rest @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    let mut chain = false;
+    let mut dry_run = false;
+    let mut confirmed = false;
+    let mut reason = None;
+    let mut iter = rest.iter();
+    while let Some(&flag) = iter.next() {
+        match flag {
+            "--chain" => {
+                if chain {
+                    return Err("duplicate --chain flag".into());
+                }
+                chain = true;
+            }
+            "--dry-run" => {
+                if dry_run {
+                    return Err("duplicate --dry-run flag".into());
+                }
+                dry_run = true;
+            }
+            "--yes" => {
+                if confirmed {
+                    return Err("duplicate --yes flag".into());
+                }
+                confirmed = true;
+            }
+            "--reason" => {
+                if reason.is_some() {
+                    return Err("duplicate --reason flag".into());
+                }
+                let value = iter.next().ok_or("--reason requires text")?;
+                if FORGET_FLAGS.contains(value) {
+                    return Err("--reason requires text, not another flag".into());
+                }
+                reason = Some(*value);
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
+    if !dry_run {
+        if reason.is_none() {
+            return Err("forget requires --reason <text> (or use --dry-run to preview)".into());
+        }
+        if !confirmed {
+            return Err(
+                "forget is irreversible; run backup and --dry-run first, then pass --yes to execute"
+                    .into(),
+            );
+        }
+    }
+    Ok((id, chain, dry_run, reason))
 }
 
 pub fn run(args: &[&str]) -> Result<Value, SetupError> {
@@ -63,28 +141,76 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
         ["restore", src, dir, actor] => {
             return workspace::initialize(Path::new(dir), actor, Some(Path::new(src)));
         }
+        ["version"] => return Ok(skill::version_info()),
+        ["skill", "show"] => return skill::show("irminsul"),
+        ["skill", "show", kind] => return skill::show(kind),
+        ["skill", "check", path] => return skill::check_file(Path::new(path), "irminsul"),
+        ["skill", "check", path, kind] => return skill::check_file(Path::new(path), kind),
         ["--dir", dir, rest @ ..] => (*dir, rest),
         _ => (".", args),
     };
     let dir = workspace::data_dir(Path::new(dir))?;
+    let forget_args = if matches!(args.first(), Some(&"forget")) {
+        Some(parse_forget(&args[1..])?)
+    } else {
+        None
+    };
     let writable = matches!(
         args,
         ["record" | "correct" | "wiki-publish"]
             | ["wiki-unpublish" | "source-register", _]
-            | ["finish-dream" | "source-finish", _, _]
+            | [
+                "finish-dream" | "source-finish" | "topic-rename" | "alias-remove",
+                _,
+                _
+            ]
             | ["source-relocate", _, _, _]
-    );
+    ) || forget_args.is_some_and(|(_, _, dry_run, _)| !dry_run);
     let mut db = workspace::open(&dir.join(workspace::DB), writable)?;
     match args {
-        ["check"] => return workspace::check(&db),
-        ["backup"] => return workspace::backup(&dir, &db),
+        ["check"] => return workspace::check(&db, false),
+        ["check", "--full"] => return workspace::check(&db, true),
+        ["backup"] => return workspace::backup(&dir, &db, None),
+        ["backup", "--output", output] => {
+            return workspace::backup(&dir, &db, Some(Path::new(output)));
+        }
+        ["dream-lock"] => return workspace::dream_lock(&dir, &local_actor(&dir)?, None),
+        ["dream-lock", "--ttl", secs] => {
+            return workspace::dream_lock(&dir, &local_actor(&dir)?, Some(secs.parse()?));
+        }
+        ["dream-lock", "--renew", token] => {
+            local_actor(&dir)?;
+            return workspace::dream_lock_renew(&dir, token, None);
+        }
+        ["dream-lock", "--renew", token, "--ttl", secs] => {
+            local_actor(&dir)?;
+            return workspace::dream_lock_renew(&dir, token, Some(secs.parse()?));
+        }
+        ["dream-unlock", "--force"] => {
+            local_actor(&dir)?;
+            return workspace::dream_unlock(&dir, None, true, false);
+        }
+        ["dream-unlock", "--force", "--allow-active"]
+        | ["dream-unlock", "--allow-active", "--force"] => {
+            local_actor(&dir)?;
+            return workspace::dream_unlock(&dir, None, true, true);
+        }
+        ["dream-unlock", token] => {
+            local_actor(&dir)?;
+            return workspace::dream_unlock(&dir, Some(token), false, false);
+        }
         _ => (),
     }
     if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != store::SCHEMA {
-        return Err(
-            "expected schema 4. For older versions, use backup and restore into a new directory"
-                .into(),
-        );
+        return Err(format!(
+            "expected schema {}. For older versions, use backup and restore into a new directory",
+            store::SCHEMA
+        )
+        .into());
+    }
+    if writable {
+        store::ensure_forget_meta(&db)?;
+        store::enable_wal(&db)?;
     }
     let value = match args {
         ["stats"] => dreaming::stats(&db)?,
@@ -111,6 +237,14 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
             &local_actor(&dir)?,
             serde_json::from_reader(io::stdin().lock())?,
         )?,
+        ["topic-rename", old, new] => {
+            local_actor(&dir)?;
+            store::rename_topic(&mut db, old, new)?
+        }
+        ["alias-remove", alias, topic] => {
+            local_actor(&dir)?;
+            store::remove_alias(&mut db, alias, topic)?
+        }
         ["changes", "--since-last-dream"] => dreaming::changes(&db)?,
         ["finish-dream", after, through] => dreaming::finish(
             &mut db,
@@ -147,6 +281,15 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
             &local_actor(&dir)?,
             serde_json::from_reader(io::stdin().lock())?,
         )?,
+        ["forget", ..] => {
+            let (id, chain, dry_run, reason) = forget_args.expect("parsed forget args");
+            let actor = if dry_run {
+                String::new()
+            } else {
+                local_actor(&dir)?
+            };
+            store::forget(&mut db, &actor, id.parse()?, chain, dry_run, reason)?
+        }
         _ => return Err(USAGE.into()),
     };
     Ok(value)

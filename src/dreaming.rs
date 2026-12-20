@@ -32,10 +32,39 @@ pub fn stats(db: &Connection) -> Result<Value, Error> {
         [],
         |r| r.get(0),
     )?;
-    Ok(
-        json!({"records":total,"topics":topics,"withdrawn":withdrawn,"last_dream":after,
-        "pending_changes":pending,"pending_sources":pending_sources}),
-    )
+    let wiki_pages = crate::wiki::index(&tx)?;
+    let mut wiki = [0_i64; 6];
+    if let Some(pages) = wiki_pages["pages"].as_array() {
+        for page in pages {
+            match page["state"].as_str() {
+                Some("current") => wiki[0] += 1,
+                Some("partial") => wiki[1] += 1,
+                Some("pending_review") => wiki[2] += 1,
+                Some("stale") => wiki[3] += 1,
+                Some("missing") => wiki[4] += 1,
+                _ => wiki[5] += 1,
+            }
+        }
+    }
+    let mut wiki_summary = json!({
+        "current": wiki[0],
+        "partial": wiki[1],
+        "pending_review": wiki[2],
+        "stale": wiki[3],
+        "missing": wiki[4]
+    });
+    if wiki[5] > 0 {
+        wiki_summary["unknown"] = json!(wiki[5]);
+    }
+    Ok(json!({
+        "records": total,
+        "topics": topics,
+        "withdrawn": withdrawn,
+        "last_dream": after,
+        "pending_changes": pending,
+        "pending_sources": pending_sources,
+        "wiki": wiki_summary
+    }))
 }
 
 pub fn changes(db: &Connection) -> Result<Value, Error> {
@@ -63,10 +92,20 @@ pub fn finish(db: &mut Connection, actor: &str, after: i64, through: i64) -> Res
     if cursor(&tx)? != after {
         return Err(Error::Conflict);
     }
-    if through <= after || through - after > PAGE_SIZE || tx.execute(
-        "INSERT INTO dream_runs(through_seq, actor) SELECT seq, ?2 FROM dream_changes WHERE seq=?1",
-        params![through, actor],
-    )? != 1 {
+    // 物理削除で seq に欠番が生じても 1 ページ分の実件数で検証する。
+    let count: i64 = tx.query_row(
+        "SELECT count(*) FROM dream_changes WHERE seq > ?1 AND seq <= ?2",
+        params![after, through],
+        |r| r.get(0),
+    )?;
+    if through <= after
+        || count == 0
+        || count > PAGE_SIZE
+        || tx.execute(
+            "INSERT INTO dream_runs(through_seq, actor) SELECT seq, ?2 FROM dream_changes WHERE seq=?1",
+            params![through, actor],
+        )? != 1
+    {
         return Err(Error::Invalid);
     }
     tx.commit()?;

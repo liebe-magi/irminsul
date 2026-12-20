@@ -71,14 +71,18 @@ impl Akasha {
         let db = self.db.clone();
         let actor = self.actor.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let mut db = db.lock().expect("database lock poisoned");
-            operation(&mut db, &actor)
+            let Ok(mut db) = db.lock() else {
+                return Err(());
+            };
+            Ok(operation(&mut db, &actor))
         })
         .await;
         match result {
-            Ok(Ok(data)) => CallToolResult::structured(data),
-            Ok(Err(err)) => CallToolResult::structured_error(json!({"error":err.to_string()})),
-            Err(_) => CallToolResult::structured_error(json!({"error":"storage_error"})),
+            Ok(Ok(Ok(data))) => CallToolResult::structured(data),
+            Ok(Ok(Err(err))) => CallToolResult::structured_error(json!({"error":err.to_string()})),
+            Ok(Err(())) | Err(_) => {
+                CallToolResult::structured_error(json!({"error":"storage_error"}))
+            }
         }
     }
 }
@@ -110,7 +114,7 @@ impl Akasha {
     }
 
     #[tool(
-        description = "読んだ版を指定して誤りの訂正、状況変化、撤回を反映する。競合時は再取得し、自動で上書きしない。"
+        description = "読んだ版を指定して誤りの訂正、状況変化、撤回、誤撤回の復帰を反映する。version_conflict時は再取得して判断し、already_withdrawn・not_withdrawn・has_successor・forgotten_claim・missing_claim_salt時は再試行せず履歴やDB状態を確認する。"
     )]
     async fn memory_correct(&self, Parameters(req): Parameters<Correct>) -> CallToolResult {
         self.execute(move |db, actor| store::correct(db, actor, req))
@@ -121,7 +125,28 @@ impl Akasha {
 type SetupError = Box<dyn std::error::Error>;
 
 fn prepare(mut db: Connection) -> Result<Arc<Mutex<Connection>>, SetupError> {
-    store::migrate(&mut db)?;
+    // 旧スキーマ DB を拒否する前に WAL 化でヘッダを書き換えない。
+    store::configure_connection(&db)?;
+    let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version == 0 {
+        let objects: i64 =
+            db.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
+        if objects != 0 {
+            return Err("unexpected non-empty database with schema version 0".into());
+        }
+        store::migrate(&mut db)?;
+    } else if version < store::SCHEMA {
+        return Err(format!(
+            "expected schema {}. For older versions, use backup and restore into a new directory",
+            store::SCHEMA
+        )
+        .into());
+    } else if version > store::SCHEMA {
+        return Err(store::Error::Schema.into());
+    } else {
+        store::ensure_forget_meta(&db)?;
+        store::enable_wal(&db)?;
+    }
     Ok(Arc::new(Mutex::new(db)))
 }
 
@@ -179,8 +204,10 @@ fn app(db: Connection, agents: Vec<Agent>) -> Result<Router, SetupError> {
 }
 
 fn local_actor(dir: &Path) -> Result<String, SetupError> {
-    let agent: LocalAgent = serde_json::from_slice(&std::fs::read(dir.join("stdio.json"))?)
-        .map_err(|_| "invalid stdio.json: expected only {name}. All connections have full memory access.")?;
+    let bytes = workspace::read_private_file(&dir.join("stdio.json"))?;
+    let agent: LocalAgent = serde_json::from_slice(&bytes).map_err(
+        |_| "invalid stdio.json: expected only {name}. All connections have full memory access.",
+    )?;
     if agent.name.trim().is_empty() {
         return Err("empty stdio agent name".into());
     }
@@ -195,6 +222,16 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+fn parse_listen(raw: &str) -> Result<std::net::SocketAddr, SetupError> {
+    let addr: std::net::SocketAddr = raw
+        .parse()
+        .map_err(|_| format!("invalid listen address: {raw}"))?;
+    if !addr.ip().is_loopback() {
+        return Err("HTTP server only binds to loopback addresses".into());
+    }
+    Ok(addr)
 }
 
 fn run() -> Result<(), SetupError> {
@@ -215,18 +252,52 @@ fn run() -> Result<(), SetupError> {
         println!("{}", cli::run(&args)?);
         return Ok(());
     }
-    let (stdio, path) = match args.as_slice() {
-        [path] if path != "--stdio" && path != "--http" => (false, path),
-        [flag, path] if flag == "--stdio" => (true, path),
-        [flag, path] if flag == "--http" => (false, path),
-        _ => return Err(cli::USAGE.into()),
+    let mut stdio = false;
+    let mut http = false;
+    let mut listen: Option<String> = None;
+    let mut path = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--stdio" {
+            stdio = true;
+        } else if arg == "--http" {
+            http = true;
+        } else if arg == "--listen" {
+            let value = iter
+                .next()
+                .and_then(|v| v.to_str())
+                .ok_or("--listen requires an address such as 127.0.0.1:8765")?;
+            listen = Some(value.to_owned());
+        } else if path.is_none() {
+            path = Some(arg);
+        } else {
+            return Err(cli::USAGE.into());
+        }
+    }
+    let Some(path) = path else {
+        return Err(cli::USAGE.into());
+    };
+    if stdio && (http || listen.is_some()) {
+        return Err("cannot combine --stdio with --http or --listen".into());
+    }
+    let listen = if stdio {
+        None
+    } else {
+        let raw = listen
+            .or_else(|| std::env::var("IRMINSUL_LISTEN").ok())
+            .unwrap_or_else(|| "127.0.0.1:8765".to_owned());
+        Some(parse_listen(&raw)?)
     };
     let dir = workspace::data_dir(Path::new(path))?;
-    serve(&dir, stdio)
+    serve(&dir, stdio, listen)
 }
 
 #[tokio::main]
-async fn serve(dir: &Path, stdio: bool) -> Result<(), SetupError> {
+async fn serve(
+    dir: &Path,
+    stdio: bool,
+    listen: Option<std::net::SocketAddr>,
+) -> Result<(), SetupError> {
     let database = dir.join(workspace::DB);
     if stdio {
         let actor = local_actor(dir)?;
@@ -239,11 +310,14 @@ async fn serve(dir: &Path, stdio: bool) -> Result<(), SetupError> {
             .await?;
         return Ok(());
     }
-    let agents = serde_json::from_slice(&std::fs::read(dir.join("agents.json"))?)
+    let bytes = workspace::read_private_file(&dir.join("agents.json"))?;
+    let agents = serde_json::from_slice(&bytes)
         .map_err(|_| "invalid agents.json: expected an array of {name, token}. All connections have full memory access.")?;
     let router = app(Connection::open(database)?, agents)?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:8765").await?;
-    eprintln!("Irminsul http://127.0.0.1:8765/mcp");
+    let addr = listen.expect("HTTP mode requires a listen address");
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound = listener.local_addr()?;
+    eprintln!("Irminsul http://{bound}/mcp");
     axum::serve(listener, router).await?;
     Ok(())
 }

@@ -4,22 +4,22 @@
 
 ## v0.4.0 開発版の実装範囲
 
-長期運用する個人用サービスとして Rust を選び、SQLite に記録、履歴、別名、再送用の応答を保存する。Nix と direnv で開発ツールを揃え、Cargo.lock で依存関係を固定する。SQLite は rusqlite 同梱版を使う。MCP と CLI で Rust のライブラリを共有し、記録・訂正・索引・変更一覧・再送用の応答を同一トランザクションで更新する。
+長期運用する個人用サービスとして Rust を選び、SQLite に記録、履歴、別名、再送用の応答を保存する。Nix と direnv で開発ツールを揃え、Cargo.lock で依存関係を固定する。SQLite は rusqlite 同梱版を使い、接続時に WAL と `busy_timeout`（10秒）を有効にして複数プロセスからの並行アクセスに備える。MCP と CLI で Rust のライブラリを共有し、記録・訂正・索引・変更一覧・再送用の応答を同一トランザクションで更新する。
 
-個人の世界樹では接続の可否だけを管理する。両方の接続方式で、接続した全員が4つの MCP ツールを使い、記録の検索・取得・登録・訂正・撤回と履歴の参照ができる。記録者は起動時に読み込む設定の `name` で決まり、再送判定にも使うため、別の主体に同じ名前を再利用しない。
+個人の世界樹では接続の可否だけを管理する。両方の接続方式で、接続した全員が4つの MCP ツールを使い、記録の検索・取得・登録・訂正・撤回・誤撤回の復帰と履歴の参照ができる。記録者は起動時に読み込む設定の `name` で決まり、再送判定にも使うため、別の主体に同じ名前を再利用しない。設定ファイル（`stdio.json`・`agents.json`）は所有者のみ読み書き可能（`0600`）であることを起動時に検査する。
 
 - **stdio**　`irminsul --stdio <data-directory>` をローカルのクライアントが起動する。専用の `stdio.json` に記録者の `name` だけを指定する。起動する OS ユーザーを信頼し、データディレクトリはそのユーザーだけがアクセスできるようにする。同じ設定を使うプロバイダーは単一の接続主体として扱う。クライアントが申告する名前は認証に使わない。HTTP 専用のデータディレクトリには `stdio.json` を置かない。
-- **Streamable HTTP**　`irminsul <data-directory>` はループバックでのみ待ち受け、各リクエストの Bearer トークンを `agents.json` の各接続元の `token` と照合する。ブラウザからの Origin 付きリクエストは拒否する。トークンは空白を含まない32文字以上のランダムな ASCII 文字列を接続元ごとに発行する。
+- **Streamable HTTP**　`irminsul [--http] [--listen <addr:port>] <data-directory>` はループバックでのみ待ち受け（既定 `127.0.0.1:8765`、環境変数 `IRMINSUL_LISTEN` でも指定可）、各リクエストの Bearer トークンを `agents.json` の各接続元の `token` と照合する。ブラウザからの Origin 付きリクエストは拒否する。トークンは空白を含まない32文字以上のランダムな ASCII 文字列を接続元ごとに発行する。
 
-履歴の指定は検索対象を切り替える。撤回しても原文と訂正理由は履歴に残る。本人の承認を要する忘却・物理削除は、現在の MCP ツールでは実行できない。
+履歴の指定は検索対象を切り替える。撤回しても原文と訂正理由は履歴に残る。本人の承認を要する忘却・物理削除はローカル CLI の `irminsul forget` に限定し、MCP ツールでは実行できない。
 
 ### 旧設定からの移行
 
 旧設定の `permissions` を含むファイルでは起動を拒否する。読み取りだけを許可していた接続元に、自動で書き込みや履歴参照を許さないためである。
 
 1. 既存のサーバーを停止し、全操作を許可できる接続元を確認する。許可できない接続元は HTTP の登録から外す。stdio では該当クライアントからの起動とデータディレクトリへのアクセスを許可しない。
-2. `stdio.json` は `name` だけのオブジェクト、`agents.json` は `name` と `token` だけのオブジェクトの配列にする。記録者名は引き継ぐ。
-3. 新版の MCP は起動時に旧 DB をスキーマ 4 に更新する。旧バイナリでは開けなくなるため、事前に下記のバックアップを取得する。旧環境を残して試す場合は別ディレクトリへ復元する。
+2. `stdio.json` は `name` だけのオブジェクト、`agents.json` は `name` と `token` だけのオブジェクトの配列にし、権限を `0600` にする。記録者名は引き継ぐ。
+3. 旧スキーマの既存 DB に対しては、CLI・MCP ともに自動更新を行わず起動を止める。新版 CLI で `backup` を取得し、`restore` で新しいディレクトリへコピー側だけをスキーマ 5 に更新して移行する。
 
 ### 公式 Skill の配信
 
@@ -64,7 +64,9 @@ Paimon の有無で返す記録や Wiki の扱いは変わらない。連携試�
 - `memory_get` は `key` に UUID、スラッグ、別名を指定する。複数の対象で同じ別名を使えば全候補を返す。UUID での履歴取得は同じ訂正・変化の系列を返す。
 - 両方とも既定では現行の記録を返す。`history: true` では当初の申告と変更履歴を記録順に返す。`at` との併用はできない。
 - `at` では撤回を除き、一致した各記録に `time_match` を付ける。有効開始がある場合は期間内（開始を含み終了を含まない）を `interval` とする。開始がない場合は `fact.occurred_at` と指定時刻が同一の瞬間で、かつ終了前なら `occurrence` とする。タイムゾーンは UTC に揃え、小数秒を丸めない。どちらの日時もなければ一致しない。最終確認日時や記録日時は判定に使わない。
-- `memory_correct` に新しい `request_id`、取得した `id` と `version`、変更理由 `reason`、操作 `revision` を渡す。`revision` は `{"correct":{"replacement":…}}`、`{"change":{"at":…,"replacement":…}}`、`{"retract":{"source":…}}` のいずれか。`replacement` は上の `fact` と同じ形式。誤りの訂正は元の有効期間を継承し、状況変化は指定した時点で旧記録から新記録に切り替わる。
+- `memory_correct` に新しい `request_id`、取得した `id` と `version`、変更理由 `reason`、操作 `revision` を渡す。`revision` は `{"correct":{"replacement":…}}`、`{"change":{"at":…,"replacement":…}}`、`{"retract":{"source":…}}`、`{"restore":{"source":…}}` のいずれか。`replacement` は上の `fact` と同じ形式。誤りの訂正は元の有効期間を継承し、状況変化は指定した時点で旧記録から新記録に切り替わる。
+- `memory_correct` のエラー判定は、まず版一致（`version_conflict`）を検査し、次に操作ごとの状態（非 `restore` の撤回済み対象は `already_withdrawn`、`restore` の未撤回対象は `not_withdrawn`、後続記録 `previous_id` ありは `has_successor`、忘却済み主張は `forgotten_claim`）を検査する。`restore` は同じ訂正系列上で後続記録を持たない撤回済み記録だけを元の `valid_from`・`valid_until` を保ったまま復帰させる。後続記録が撤回済みであっても `has_successor` で拒否され、末端後継を単体 `forget` すると復帰可能になるが、中間後継の単体 `forget` では孫が `previous_id` を引き継ぐため拒否が維持される。同一トピックの別系列（独立記録）とは干渉せず重複して並び得る。過去 `valid_until` の記録を復帰した場合は `status: "ended"` となり通常検索には出ず過去時点の `at` 照会にのみ戻る。
+- 通常照会を含む各記録には `temporal_kind`（`valid_from` ありなら `interval`、なくて `occurred_at` ありなら `occurrence`、どちらもなければ `unspecified`）を付与する。単発の出来事・観測は従来の `status: "current"` から破壊的に変更し、過去の出来事は `status: "occurred"`、未来の予定は `"scheduled"` とする。通常照会（`memory_search` / `memory_get`）は `current`・`occurred`・`scheduled` を返すため、`status == "current"` だけで絞り込まないよう注意する。登録時に別名が他トピックと重複した場合は `ambiguous_aliases` で通知し、物理削除済みの主張の再投入（`record`・`correct` による置換・`restore`・および取り下げた Wiki の `markdown` または全体と一致する `wiki-publish`）は `forgotten_claim` で拒否する。主張ハッシュは `valid_from` / `occurred_at` を含むため期間・時点が異なる別主張（`Change` で開始時点が変わった別記録など）は過剰ブロックしない。またハッシュの正規化は前後空白除去・NFKC・小文字化であり、文中の空白差分は既知の制限として正規化しない。ソルト欠損時に `forgotten_claims` に既存行がある場合は `record`・`correct`・`wiki-publish`・`forget` のすべてが `missing_claim_salt` で停止する。
 - 書き込みの応答を失ったら同じ入力と再送 UUID で再試行する。異なる内容での使い回しは `request_id_reused`、古い版への訂正は `version_conflict`。競合時は再取得して判断する。検索結果が空の場合とエラーを区別し、記録にない理由は推測しない。
 
 ### Wiki と未反映の記憶
@@ -92,16 +94,20 @@ Paimon の有無で返す記録や Wiki の扱いは変わらない。連携試�
 
 | 操作 | 内容 |
 |---|---|
-| `stats` | 全記録数（撤回済みを含む）、トピック数、撤回数、前回完了した番号、未確認の変更数、最新版が未確認の資料数 `pending_sources` |
+| `version` / `skill show` / `skill check` | バイナリ版・対応スキーマ版・埋め込み Skill ハッシュの表示、およびローカル配置済み Skill との一致検査 |
+| `stats` | 全記録数（撤回済みを含む）、トピック数、撤回数、前回完了した番号、未確認の変更数、未確認資料数 `pending_sources`、状態別の `wiki` 件数 |
 | `changes --since-last-dream` | 前回完了位置 `after` の次から最大100件の変更と末尾 `through`。各行は連番、対象 ID、変更時の版、トピック |
 | `inspect <key>` / `search <query>` | MCP の取得・検索と同じ条件。`--history` と `--at <RFC3339>` は排他 |
 | `record` / `correct` | 対応する MCP ツールの引数を標準入力から JSON で1件受け取る。記録者はローカルの `stdio.json` の名前 |
+| `topic-rename <old> <new>` / `alias-remove <alias> <topic>` | 旧スラッグを別名に残したトピック改名（関連 Wiki も移動）と、誤登録別名の削除 |
 | `wiki-index` | トピック、Markdown 先頭の見出し、上記の状態を一覧表示。失効時は見出しを返さない |
-| `wiki-publish` | 標準入力から1ページの JSON を受け取り、登録版と索引を更新 |
-| `wiki-unpublish <topic>` | 指定トピックの登録版と索引を取り下げる。原記録と作業ファイルは維持 |
-| `finish-dream <after> <through>` | 確認した範囲の終端、実行者、完了時刻を DB に残す。記憶の変更は発生しない |
-| `check` | スキーマ、主要な表・列・トリガー、SQLite の整合性と外部キーを検査 |
-| `backup` / `restore` | 下記の DB スナップショットの作成と新規ディレクトリへの復元 |
+| `wiki-publish` | 標準入力から1ページの JSON（任意の `expected_published_at` による楽観ロック対応）を受け取り、登録版と索引を更新。忘却により取り下げた Wiki の `markdown` または全体と同一内容の再登録は `forgotten_claim` で拒否（別表現への書き換え転記は対象外） |
+| `wiki-unpublish <topic>` | 指定トピックの登録版と索引を無条件に取り下げる。原記録と作業ファイルは維持 |
+| `dream-lock [--ttl <sec>]` / `--renew <token>` / `dream-unlock <token> \| --force [--allow-active]` | 同一端末・同一 OS ユーザー内での Dreaming 同士の重複を防ぐ任意協力ロック（`dreaming/` への `flock` で全操作を直列化、TTL 1〜604800 秒・既定 1800 秒、`--renew` は `Active` のみで取得から最大 24 時間まで）。失効時は `reclaimed: true` 付きで自動回収（旧形式ロックは `acquired_at`＋既定 TTL で推定）。有効期限内ロックへの素の `--force` は拒否し、`--force` は失効・破損・読取不能ロック回収用とする（緊急時は `--force --allow-active` で警告付き解放）。日常の MCP・CLI 書き込みはブロックしない |
+| `finish-dream <after> <through>` | 確認した範囲の終端、実行者、完了時刻を DB に残す（実件数で検証。途中の忘却で `through` 自体が消えた場合は `changes` を再取得する）。記憶の変更は発生しない |
+| `forget <id> [--chain] [--dry-run] [--reason <text> --yes]` | 本人承認に基づく不可逆な物理削除（復旧不可。事前に `backup` と `--dry-run` を推奨し、本実行は `--reason` と `--yes` が必須）。本文・履歴・FTS5・引用 Wiki・再送控えを消去し、DB 固有ソルト付きハッシュで復活を防ぐ。他接続競合で `VACUUM` できない場合は `compacted: false` と警告を返す。`--reason` には忘却対象の本文や固有名詞を書かない |
+| `check [--full]` | スキーマ、主要な表・列・トリガー、SQLite の整合性と外部キーを検査。`--full` で一時コピーに対する FTS5 整合性も検証。`forget_meta` 表欠損時は `forget_meta_missing: true`（`backup`→`restore` で修復可）、忘却履歴あり＋ソルト欠損時は `claim_salt_missing: true`（`missing_claim_salt` 停止状態のため事前バックアップから復元要）を返す |
+| `backup [--output <path>]` / `restore` | 下記の DB スナップショットの作成（任意出力先指定可）と新規ディレクトリへの復元 |
 
 **差分を失わないための規則**　スキーマ 2 で導入した `dream_changes` に記録の追加と版の更新をトリガーで記録する。訂正では元の記録の更新と新しい記録の追加が別々に並ぶ。スキーマ 1 から移行したときは既存の各記録の最新版を一度ずつ登録する。過去の撤回理由は引き続き履歴から取得する。原資料や Wiki の編集・登録だけでは変更一覧に載らない。未反映の判定は整理の完了位置から独立している。変更が空でも索引で失効ページや移行時の未登録トピックを確認できる。
 
@@ -190,7 +196,7 @@ CLIのオプションは開発機のヘルプで確認した。実際の無人�
 
 - 個人の記録・履歴の正本を SQLite に置く。既存のMarkdownは切替を決めるまで原資料として読み取り、双方向同期を始めない。生成Wikiと検索索引は再構築できるようにする。
 - UUID・別名の一致と全文検索から始める。日本語の部分一致、製品型番、表記揺れを試し、FTS5の分割方法を選ぶ。意味検索は実際の取りこぼしを測って判断する。
-- DBや原資料はリポジトリ外へ置く。常駐管理はmacOSの launchd、バックアップは別の保存先を候補とする。外部保存先からの復元も試験する。接続不能と検索結果なしを呼び分ける。
+- DBや原資料はリポジトリ外へ置く。常駐管理はmacOSの launchd（`--http --listen 127.0.0.1:8765 <data-dir>` を `KeepAlive` で起動）、バックアップは `irminsul backup --output <外部保存先>` で別ストレージへ定期送付し、`irminsul check --full` で FTS5 を含む整合性を定期点検する。外部保存先からの復元も試験する。接続不能と検索結果なしを呼び分ける。
 - 初期版は架空のデータで試す。実データの投入前に、接続主体の認証、ログの範囲、外部LLMへ送る条件、削除と復元の手順を確認する。
 
 ## 4. 検証の順番

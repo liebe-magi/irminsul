@@ -29,7 +29,7 @@ description: Irminsul（世界樹）で利用者の過去の出来事、所有�
 - 記録・Wiki の `pending_sources` は、引用した版（`cited_version`）より新しい版（`latest_version`）が未確認の資料。Wiki の `pending_review` も同じ注意を示す。影響する主張には「第1版では北棟。第2版は未確認」のように留保を付ける。新版の内容や変更箇所を推測しない。
 - `stale` は根拠の更新・撤回・期間終了によってページが失効した状態。現行の記録を使い、経緯が必要なら `invalidated` の ID で履歴を確認する。Wiki の `sources` からも原記録を辿れる。
 - 同じ時点について根拠が食い違う場合は、両方の出典を示して判断を保留する。
-- 現在の状態は通常検索、過去の実態は `at` で調べる。`time_match` が `occurrence` ならその瞬間の出来事・観測、`interval` ならその時点で有効な状態。通常検索で `current` でも単発の観測から現在の所在を断定しない。該当なしなら通常検索でも日時を確認する。撤回済みの誤りは過去の実態にも使わない。
+- 現在の状態は通常検索、過去の実態は `at` で調べる。`valid_from` がある記録は `temporal_kind` / `time_match` が `interval`（継続する状態）、`valid_from` がなく `occurred_at` のみの記録は `occurrence`（過去は `status: "occurred"`、未来は `"scheduled"`）。通常検索では `current`・`occurred`・`scheduled` が返るため、単発の観測や未来の予定を現在の継続状態と断定しない。該当なしなら通常検索でも日時を確認する。撤回済みの誤りは過去の実態にも使わない。
 - 「当時どう申告したか」は `history: true` で調べる。`at` との併用はできない。訂正前の内容には訂正経緯を添える。
 - 出典と時点を示し、申告・観測・推論を区別する。記録のない理由や好みは不明と答える。検索結果が空の場合と、認証失敗や接続障害で確認できない場合を区別する。
 
@@ -105,3 +105,26 @@ description: Irminsul（世界樹）で利用者の過去の出来事、所有�
   }
 }
 ```
+
+**撤回の復帰（`restore`）**　誤って撤回した記録（同じ訂正系列上で後続記録 `previous_id` を持たない撤回済み記録のみ）を、元の `valid_from`・`valid_until` と同じ履歴系列を保ったまま復帰させる。履歴で最新の `version` を確認して指定する。
+- エラーの優先順位と対処：`version_conflict`（版ずれ）は再取得して確認する。`not_withdrawn`（未撤回）・`has_successor`（後続記録あり。後続が撤回済みでも拒否される）・`already_withdrawn`（撤回済み記録への非 `restore` 操作）・`forgotten_claim`（忘却済み主張）・`missing_claim_salt`（ソルト欠損による保護停止）は再試行せず履歴や DB 状態を確認する。
+- 末端の後継を単体 `forget` した場合は後続がなくなるため復帰可能になるが、中間の後継を単体 `forget` した場合は孫記録が `previous_id` を引き継ぐため引き続き `has_successor` で拒否される。
+- 過去 `valid_until` を持つ記録は復帰しても `status: "ended"` となり通常検索には出ず、過去時点の `at` 照会でのみ見える。同一トピックの別系列（独立記録）とは別扱いであり、復帰時に独立記録と重複して並ぶことがある。復帰しても引用元の Wiki は自動で再公開されず `stale` のまま残る。
+
+```json
+{
+  "request_id": "4e14c9d7-9c12-43cb-b867-761cb78349d2",
+  "id": "73140301-cd44-4d53-9c68-2980c7e481c1",
+  "version": 2,
+  "reason": "製造番号を再確認したところ同じカメラの購入明細だった",
+  "revision": {
+    "restore": {
+      "source": {"kind": "document", "reference": "試験用購入明細・再確認"}
+    }
+  }
+}
+```
+
+### 物理削除（明示的な忘却）について
+
+`memory_correct` の `retract` は履歴に原文が残る論理撤回であり、物理削除ではない。履歴ごと物理削除したい依頼を受けた場合は、MCP ツールからは実行できない旨を伝え、本人がローカル環境で事前バックアップ（`irminsul backup`）と `--dry-run` 確認のうえ `irminsul forget ... --reason <理由> --yes` を実行するよう案内する。`forget` は不可逆で `restore` では戻せず、`--reason` に忘却対象の本文や固有名詞を書いてはならない。

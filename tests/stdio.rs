@@ -31,6 +31,8 @@ impl Client {
             }),
         );
         assert!(init["capabilities"]["tools"].is_object());
+        assert_eq!(init["serverInfo"]["name"], "irminsul");
+        assert_eq!(init["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
         client.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
         client
     }
@@ -55,6 +57,18 @@ impl Client {
     }
 }
 
+fn write_private(path: &Path, content: &str) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    file.write_all(content.as_bytes()).unwrap();
+}
+
 #[test]
 fn two_stdio_processes_require_config_and_share_committed_records() {
     let dir = tempfile::tempdir().unwrap();
@@ -65,15 +79,19 @@ fn two_stdio_processes_require_config_and_share_committed_records() {
         .unwrap();
     assert!(!missing.status.success());
     assert!(!dir.path().join("irminsul.sqlite3").exists());
-    std::fs::write(dir.path().join("stdio.json"), r#"{"name":"local"}"#).unwrap();
+    write_private(&dir.path().join("stdio.json"), r#"{"name":"local"}"#);
     let mut a = Client::start(dir.path());
     let mut b = Client::start(dir.path());
-    assert_eq!(
-        a.request(2, "tools/list", json!({}))["tools"]
-            .as_array()
-            .unwrap()
-            .len(),
-        4
+    let tools = a.request(2, "tools/list", json!({}))["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(tools.len(), 4);
+    assert!(
+        !tools
+            .iter()
+            .any(|t| t["name"].as_str().unwrap_or("").contains("forget")),
+        "MCP tools must never expose forget"
     );
     let created = a.request(
         3,
@@ -106,7 +124,7 @@ fn two_stdio_processes_require_config_and_share_committed_records() {
 #[test]
 fn stdio_serves_the_local_skill_and_only_its_public_resource() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("stdio.json"), r#"{"name":"local"}"#).unwrap();
+    write_private(&dir.path().join("stdio.json"), r#"{"name":"local"}"#);
     let mut client = Client::start(dir.path());
     let uri = "skill://irminsul/SKILL.md";
     let local = include_str!("../.agents/skills/irminsul/SKILL.md");
@@ -131,7 +149,7 @@ fn stdio_serves_the_local_skill_and_only_its_public_resource() {
 #[test]
 fn served_skill_revision_examples_work_as_memory_correct_arguments() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("stdio.json"), r#"{"name":"local"}"#).unwrap();
+    write_private(&dir.path().join("stdio.json"), r#"{"name":"local"}"#);
     let mut client = Client::start(dir.path());
     let read = client.request(
         2,
@@ -151,6 +169,7 @@ fn served_skill_revision_examples_work_as_memory_correct_arguments() {
             "change" => ("カメラを所有している", "ended"),
             "correct" => ("カメラの色は白", "withdrawn"),
             "retract" => ("カメラの購入日は2025年4月1日", "withdrawn"),
+            "restore" => ("カメラの購入日は2025年4月1日", "current"),
             _ => panic!("unexpected revision: {revision}"),
         };
         let created = client.request(
@@ -165,6 +184,19 @@ fn served_skill_revision_examples_work_as_memory_correct_arguments() {
         assert_eq!(created["isError"], false, "{created}");
         uuid::Uuid::parse_str(args["id"].as_str().unwrap()).unwrap();
         args["id"] = created["structuredContent"]["id"].clone();
+        if kind == "restore" {
+            let retracted = client.request(
+                seq + 1,
+                "tools/call",
+                json!({"name":"memory_correct","arguments":{
+                    "request_id":uuid::Uuid::new_v4(),"id":args["id"],"version":1,
+                    "reason":"誤って撤回",
+                    "revision":{"retract":{"source":{"kind":"statement","reference":"試験会話1"}}}
+                }}),
+            );
+            assert_eq!(retracted["isError"], false, "{retracted}");
+            seq += 1;
+        }
         let result = client.request(
             seq + 1,
             "tools/call",
@@ -173,13 +205,16 @@ fn served_skill_revision_examples_work_as_memory_correct_arguments() {
         assert_eq!(result["isError"], false, "{result}");
         let receipt = &result["structuredContent"];
         assert_eq!(receipt["old"]["status"], status);
-        assert_eq!(receipt["new"].is_null(), kind == "retract");
+        assert_eq!(
+            receipt["new"].is_null(),
+            matches!(kind.as_str(), "retract" | "restore")
+        );
         kinds.push(kind);
         seq += 2;
     }
     client.close();
     kinds.sort();
-    assert_eq!(kinds, ["change", "correct", "retract"]);
+    assert_eq!(kinds, ["change", "correct", "restore", "retract"]);
 }
 
 #[test]
@@ -368,8 +403,11 @@ fn mcp_validates_document_versions_without_publishing_files() {
         "not_found"
     );
     let saved = call("memory_record", record(&doc["id"], 1));
-    assert_eq!(saved["status"], "current");
+    assert_eq!(saved["status"], "occurred");
+    assert_eq!(saved["temporal_kind"], "occurrence");
     let before = call("memory_get", json!({"key":saved["id"]}));
+    assert_eq!(before["records"][0]["status"], "occurred");
+    assert_eq!(before["records"][0]["temporal_kind"], "occurrence");
     assert!(before["records"][0].get("pending_sources").is_none());
     assert_eq!(
         before["records"][0]["fact"]["source"]["document"],
@@ -424,5 +462,315 @@ fn mcp_validates_document_versions_without_publishing_files() {
             version
         );
     }
+    client.close();
+}
+
+#[test]
+fn concurrent_stdio_and_cli_writes_succeed_with_wal_and_busy_timeout() {
+    use std::sync::{Arc, Barrier};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("tree");
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_irminsul"))
+            .arg("init")
+            .arg(&dir)
+            .arg("local")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let db = rusqlite::Connection::open(dir.join("irminsul.sqlite3")).unwrap();
+    let mode: String = db
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode.to_ascii_lowercase(), "wal");
+    drop(db);
+
+    let per_worker = 10;
+    let barrier = Arc::new(Barrier::new(3));
+    let mut handles = Vec::new();
+
+    for worker in 0..2 {
+        let dir = dir.clone();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut client = Client::start(&dir);
+            barrier.wait();
+            for i in 0..per_worker {
+                let res = client.request(
+                    (i + 2) as u32,
+                    "tools/call",
+                    json!({"name":"memory_record","arguments":{
+                        "request_id":uuid::Uuid::new_v4(),
+                        "topic":"concurrent",
+                        "fact":{"text":format!("stdio-{worker}-{i}"),
+                            "source":{"kind":"statement","reference":format!("w{worker}#{i}")}}
+                    }}),
+                );
+                assert_eq!(res["isError"], false, "{res}");
+            }
+            client.close();
+        }));
+    }
+
+    {
+        let dir = dir.clone();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for i in 0..per_worker {
+                let payload = json!({
+                    "request_id":uuid::Uuid::new_v4(),
+                    "topic":"concurrent",
+                    "fact":{"text":format!("cli-{i}"),
+                        "source":{"kind":"statement","reference":format!("cli#{i}")}}
+                });
+                let mut child = Command::new(env!("CARGO_BIN_EXE_irminsul"))
+                    .current_dir(&dir)
+                    .arg("record")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                write!(child.stdin.take().unwrap(), "{payload}").unwrap();
+                let out = child.wait_with_output().unwrap();
+                assert!(out.status.success(), "{out:?}");
+            }
+        }));
+    }
+
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let stats_out = Command::new(env!("CARGO_BIN_EXE_irminsul"))
+        .current_dir(&dir)
+        .arg("stats")
+        .output()
+        .unwrap();
+    assert!(stats_out.status.success(), "{stats_out:?}");
+    let stats: Value = serde_json::from_slice(&stats_out.stdout).unwrap();
+    assert_eq!(stats["records"], per_worker * 3);
+}
+
+#[test]
+fn stdio_refuses_implicit_migration_of_older_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("irminsul.sqlite3")).unwrap();
+    db.execute_batch(include_str!("../src/schema.sql")).unwrap();
+    drop(db);
+    write_private(&dir.path().join("stdio.json"), r#"{"name":"local"}"#);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_irminsul"))
+        .arg("--stdio")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("backup and restore"), "{stderr}");
+
+    let db = rusqlite::Connection::open(dir.path().join("irminsul.sqlite3")).unwrap();
+    let version: i64 = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
+    let mode: String = db
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode.to_ascii_lowercase(), "delete");
+    assert!(!dir.path().join("irminsul.sqlite3-wal").exists());
+}
+
+#[test]
+fn stdio_refuses_non_empty_database_with_version_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("irminsul.sqlite3")).unwrap();
+    db.execute_batch("CREATE TABLE unrelated (id INTEGER PRIMARY KEY);")
+        .unwrap();
+    drop(db);
+    write_private(&dir.path().join("stdio.json"), r#"{"name":"local"}"#);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_irminsul"))
+        .arg("--stdio")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("non-empty"), "{stderr}");
+}
+
+#[test]
+fn insecure_config_permissions_and_non_loopback_listen_are_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let stdio_cfg = dir.path().join("stdio.json");
+    std::fs::write(&stdio_cfg, r#"{"name":"local"}"#).unwrap();
+    std::fs::set_permissions(&stdio_cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_irminsul"))
+        .arg("--stdio")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("insecure permissions")
+    );
+
+    let agents_cfg = dir.path().join("agents.json");
+    std::fs::write(
+        &agents_cfg,
+        format!(r#"[{{"name":"a","token":"{}"}}]"#, "a".repeat(32)),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agents_cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_irminsul"))
+        .args(["--http", "--listen", "127.0.0.1:0"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("insecure permissions")
+    );
+
+    std::fs::set_permissions(&agents_cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let non_loopback = Command::new(env!("CARGO_BIN_EXE_irminsul"))
+        .args(["--http", "--listen", "0.0.0.0:8765"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(!non_loopback.status.success());
+    assert!(
+        String::from_utf8(non_loopback.stderr)
+            .unwrap()
+            .contains("loopback")
+    );
+}
+
+#[test]
+fn mcp_memory_correct_returns_distinct_lifecycle_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    write_private(&dir.path().join("stdio.json"), r#"{"name":"local"}"#);
+    let mut client = Client::start(dir.path());
+    let mut seq = 1;
+    let mut call_raw = |name: &str, arguments: Value| {
+        seq += 1;
+        client.request(
+            seq,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        )
+    };
+
+    let created = call_raw(
+        "memory_record",
+        json!({
+            "request_id": uuid::Uuid::new_v4(),
+            "topic": "lifecycle-mcp",
+            "fact": {"text": "初期値", "source": {"kind": "statement", "reference": "m0"}}
+        }),
+    );
+    assert_eq!(created["isError"], false);
+    let id = created["structuredContent"]["id"].clone();
+
+    // 現行記録への restore -> not_withdrawn
+    let res_not_withdrawn = call_raw(
+        "memory_correct",
+        json!({
+            "request_id": uuid::Uuid::new_v4(),
+            "id": id,
+            "version": 1,
+            "reason": "現行へのrestore",
+            "revision": {"restore": {"source": {"kind": "statement", "reference": "m1"}}}
+        }),
+    );
+    assert_eq!(res_not_withdrawn["isError"], true);
+    assert_eq!(
+        res_not_withdrawn["structuredContent"]["error"],
+        "not_withdrawn"
+    );
+
+    // 撤回 → 最新 version での再撤回 -> already_withdrawn
+    let retracted = call_raw(
+        "memory_correct",
+        json!({
+            "request_id": uuid::Uuid::new_v4(),
+            "id": id,
+            "version": 1,
+            "reason": "撤回",
+            "revision": {"retract": {"source": {"kind": "statement", "reference": "m2"}}}
+        }),
+    );
+    assert_eq!(retracted["isError"], false);
+    let res_already_withdrawn = call_raw(
+        "memory_correct",
+        json!({
+            "request_id": uuid::Uuid::new_v4(),
+            "id": id,
+            "version": 2,
+            "reason": "二重撤回",
+            "revision": {"retract": {"source": {"kind": "statement", "reference": "m3"}}}
+        }),
+    );
+    assert_eq!(res_already_withdrawn["isError"], true);
+    assert_eq!(
+        res_already_withdrawn["structuredContent"]["error"],
+        "already_withdrawn"
+    );
+
+    // 復帰 → correct で後続作成 → 旧記録への restore -> has_successor
+    let restored = call_raw(
+        "memory_correct",
+        json!({
+            "request_id": uuid::Uuid::new_v4(),
+            "id": id,
+            "version": 2,
+            "reason": "復帰",
+            "revision": {"restore": {"source": {"kind": "statement", "reference": "m4"}}}
+        }),
+    );
+    assert_eq!(restored["isError"], false);
+    let replaced = call_raw(
+        "memory_correct",
+        json!({
+            "request_id": uuid::Uuid::new_v4(),
+            "id": id,
+            "version": 3,
+            "reason": "訂正",
+            "revision": {"correct": {"replacement": {
+                "text": "訂正後",
+                "source": {"kind": "statement", "reference": "m5"}
+            }}}
+        }),
+    );
+    assert_eq!(replaced["isError"], false);
+    let res_has_successor = call_raw(
+        "memory_correct",
+        json!({
+            "request_id": uuid::Uuid::new_v4(),
+            "id": id,
+            "version": 4,
+            "reason": "後続ありのrestore",
+            "revision": {"restore": {"source": {"kind": "statement", "reference": "m6"}}}
+        }),
+    );
+    assert_eq!(res_has_successor["isError"], true);
+    assert_eq!(
+        res_has_successor["structuredContent"]["error"],
+        "has_successor"
+    );
+
     client.close();
 }

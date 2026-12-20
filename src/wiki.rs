@@ -22,6 +22,9 @@ pub struct Page {
     sources: Vec<Citation>,
     #[serde(default)]
     questions: Vec<String>,
+    /// 指定された場合、現在の published_at と一致するときだけ置換する（未登録を期待する場合は空文字）。
+    #[serde(default)]
+    expected_published_at: Option<String>,
 }
 
 pub fn publish(db: &mut Connection, actor: &str, page: Page) -> Result<Value> {
@@ -32,8 +35,32 @@ pub fn publish(db: &mut Connection, actor: &str, page: Page) -> Result<Value> {
         check(question)?;
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(expected) = &page.expected_published_at {
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT published_at FROM wiki_pages WHERE topic=?1",
+                [&topic],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let matched = match (expected.as_str(), current.as_deref()) {
+            ("", None) => true,
+            (exp, Some(cur)) => {
+                let normalized_exp = exp
+                    .parse::<chrono::DateTime<Utc>>()
+                    .map(timestamp)
+                    .unwrap_or_else(|_| exp.to_owned());
+                normalized_exp == cur
+            }
+            _ => false,
+        };
+        if !matched {
+            return Err(Error::Conflict);
+        }
+    }
     let now = timestamp(Utc::now());
     let searchable = normalize(&format!("{}\n{}", page.markdown, page.questions.join("\n")));
+    crate::store::check_wiki_not_forgotten(&tx, &topic, &page.markdown, &searchable)?;
     tx.execute("DELETE FROM wiki_pages WHERE topic=?1", [&topic])?;
     tx.execute(
         "INSERT INTO wiki_pages(topic,markdown,questions,searchable,published_at,published_by)

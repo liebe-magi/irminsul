@@ -44,6 +44,7 @@ irminsul inspect camera-a --history
 - `sources/` に許可した原資料を置きます。エージェントは関連記録を調べ、`wiki/` に根拠付きの説明、`dreaming/reports/` に作業結果、`dreaming/proposals/` に保留事項を残します。
 - `record` と `correct` は MCP と同じ JSON 引数を標準入力から読みます。正本の変更には CLI を使い、直接の SQL 操作は読み取りに限ります。
 - 確認を終えたら、最初に取得した `after` と `through` を `irminsul finish-dream <after> <through>` に渡します。詳しくは[差分管理と完了手順](docs/runtime.md#ローカル-cli-と手動-dreaming)を参照してください。
+- 本人の明示的な依頼による物理削除はローカル CLI の `irminsul forget <id> [--chain] --reason <理由> --yes` に限定しています（MCP からは実行できません）。物理削除は不可逆で `restore` でも戻せないため、事前に `irminsul backup` と `--dry-run` で影響範囲を確認し、`--reason` には忘却対象の本文や固有名詞を書かないでください。
 
 ### Markdown から一つの記憶を移す
 
@@ -85,7 +86,7 @@ irminsul inspect k72 --at 2025-05-03T12:00:00+09:00
 irminsul inspect k72 --at 2025-05-03T12:00:01+09:00
 ```
 
-`time_match` が `occurrence` ならその瞬間の出来事、`interval` なら有効期間内の状態です。過去に北棟で確認したことから現在の所在は判断できません。
+`valid_from` がある記録は `occurred_at` の有無にかかわらず `temporal_kind: "interval"`（継続状態）として扱われ、`valid_from` がなく `occurred_at` のみを持つ記録は `temporal_kind: "occurrence"`（過去の観測は `status: "occurred"`、未来の予定は `status: "scheduled"`）になります。通常の検索・取得は `current`・`occurred`・`scheduled` を返します（`status == "current"` だけで絞り込むと単発観測や未来の予定が落ちる点に注意してください）。過去に北棟で確認したことから現在の所在は判断できません。
 
 ### Wiki を登録して検索する
 
@@ -107,12 +108,12 @@ irminsul search 旅行機材
 
 ### バックアップと旧版からの移行
 
-**新版の MCP で起動すると DB は自動的にスキーマ 4 へ更新され、旧版では開けなくなります。** 旧環境を残して試すには、先に新版 CLI でバックアップを取り、新しい場所へ復元します。次の例は上の作業ディレクトリで `jq` を使います。
+**旧スキーマの DB は MCP 起動時・CLI 実行時ともに自動更新しません。** 旧環境を残して現行スキーマへ移行するには、新版 CLI でバックアップを取り、新しい場所へ復元します。`backup --output <path>` でデータディレクトリ外の保存先も指定できます。次の例は上の作業ディレクトリで `jq` を使います。
 
 ```fish
 set snapshot (irminsul backup | jq -r .backup)
 irminsul restore "$snapshot" "$work/restored" (hostname)
-irminsul --dir "$work/restored" check
+irminsul --dir "$work/restored" check --full
 ```
 
 バックアップは登録版の Wiki、資料の参照先・版・確認状況を含む SQLite DB が対象です。原本の各版、作業用 Markdown、整理報告、保留ファイル、接続設定は別途保管してください。復元先には新しい stdio 設定と最新の作業指示・Skill が作られます。原本を復元したら `source-index --verify` で照合できます。
@@ -169,7 +170,8 @@ set data_dir (mktemp -d)
 set token_a (openssl rand -hex 32)
 set token_b (openssl rand -hex 32)
 printf '[{"name":"agent-a","token":"%s"},{"name":"agent-b","token":"%s"}]\n' "$token_a" "$token_b" > "$data_dir/agents.json"
-direnv exec . cargo run --locked -- "$data_dir"
+chmod 600 "$data_dir/agents.json"
+direnv exec . cargo run --locked -- --http --listen 127.0.0.1:8765 "$data_dir"
 ```
 
 各 MCP クライアントで Streamable HTTP の接続先を `http://127.0.0.1:8765/mcp` にし、`Authorization: Bearer <token>` にそれぞれの値を設定します。トークンは会話に貼らず、クライアントの秘密情報設定で渡してください。DB は同じディレクトリの `irminsul.sqlite3` に作成されます。
