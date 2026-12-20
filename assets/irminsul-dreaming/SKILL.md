@@ -5,7 +5,7 @@ description: Irminsul のデータディレクトリで Dreaming を実行する
 
 # 世界樹の整理
 
-作業対象のディレクトリで `irminsul check` と `irminsul stats` を実行する。整合性に問題があれば変更を止める。点検だけの依頼では記録・ファイル・完了位置を変更しない。変更作業を始める前に `irminsul dream-lock` で排他ロックを取得し、`irminsul backup` を実行する。原本や作業ファイルはバックアップに含まれない。作業を終えたら（途中中断を含む）取得したトークンで `irminsul dream-unlock <token>` を実行する。
+作業対象のディレクトリで `irminsul check` と `irminsul stats` を実行する。整合性に問題があれば変更を止める。点検だけの依頼では記録・ファイル・完了位置を変更しない。変更作業を始める前に `irminsul dream-lock` で任意協力ロック（Dreaming 同士の重複防止。日常の MCP 書き込みは止めない）を取得し、`irminsul backup` を実行する。原本や作業ファイルはバックアップに含まれない。作業を終えたら（途中中断を含む）取得したトークンで `irminsul dream-unlock <token>` を実行する。
 
 ## 対象を絞る
 
@@ -108,7 +108,7 @@ description: Irminsul のデータディレクトリで Dreaming を実行する
 ## Wiki の反映
 
 1. `irminsul inspect <topic>` を読み直し、`wiki/` の Markdown に現在の説明と根拠をまとめる。先頭の `# 見出し` が索引に載る。保留事項は原資料と照合し、両方の主張と未解決の理由を本文に示す。
-2. `irminsul wiki-publish` の標準入力に次の形式の JSON を1件渡す。`markdown` は作業ファイルの内容。`sources` には実際に反映した記録だけを1回ずつ列挙し、対象トピックの記録を最低1件含める。未解決なら両方を引用し、`questions` にも何が食い違うか書く。登録はページ全体の置換なので、既存の未解決事項を落とさない。
+2. `irminsul wiki-publish` の標準入力に次の形式の JSON を1件渡す。`markdown` は作業ファイルの内容。`sources` には実際に反映した記録だけを1回ずつ列挙し、対象トピックの記録を最低1件含める。未解決なら両方を引用し、`questions` にも何が食い違うか書く。登録はページ全体の置換なので、既存の未解決事項を落とさず、競合上書きを防ぐため `expected_published_at`（未登録なら `""`、既存ページの更新なら直前に `inspect` で確認した `published_at`）を必ず指定する。
 
 ```json
 {"topic":"sheet-p30","markdown":"# 星空シート\n当番表は港、引き継ぎ票は丘。所在は未確定。","sources":[{"id":"<当番表の記録ID>","version":1},{"id":"<引き継ぎ票の記録ID>","version":1}],"questions":["港と丘のどちらの物置にあったか"]}

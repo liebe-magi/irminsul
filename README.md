@@ -85,7 +85,7 @@ irminsul inspect k72 --at 2025-05-03T12:00:00+09:00
 irminsul inspect k72 --at 2025-05-03T12:00:01+09:00
 ```
 
-`time_match` や `temporal_kind` が `occurrence`（`status` が `occurred`）ならその瞬間の出来事、`interval` なら有効期間内の状態です。過去に北棟で確認したことから現在の所在は判断できません。
+`valid_from` がある記録は `occurred_at` の有無にかかわらず `temporal_kind: "interval"`（継続状態）として扱われ、`valid_from` がなく `occurred_at` のみを持つ記録は `temporal_kind: "occurrence"`（過去の観測は `status: "occurred"`、未来の予定は `status: "scheduled"`）になります。通常の検索・取得は `current` と `occurred` の両方を返します（`status == "current"` だけで絞り込むと単発観測が落ちる点に注意してください）。過去に北棟で確認したことから現在の所在は判断できません。
 
 ### Wiki を登録して検索する
 

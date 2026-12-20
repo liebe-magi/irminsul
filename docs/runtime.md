@@ -65,7 +65,7 @@ Paimon の有無で返す記録や Wiki の扱いは変わらない。連携試�
 - 両方とも既定では現行の記録を返す。`history: true` では当初の申告と変更履歴を記録順に返す。`at` との併用はできない。
 - `at` では撤回を除き、一致した各記録に `time_match` を付ける。有効開始がある場合は期間内（開始を含み終了を含まない）を `interval` とする。開始がない場合は `fact.occurred_at` と指定時刻が同一の瞬間で、かつ終了前なら `occurrence` とする。タイムゾーンは UTC に揃え、小数秒を丸めない。どちらの日時もなければ一致しない。最終確認日時や記録日時は判定に使わない。
 - `memory_correct` に新しい `request_id`、取得した `id` と `version`、変更理由 `reason`、操作 `revision` を渡す。`revision` は `{"correct":{"replacement":…}}`、`{"change":{"at":…,"replacement":…}}`、`{"retract":{"source":…}}`、`{"restore":{"source":…}}` のいずれか。`replacement` は上の `fact` と同じ形式。誤りの訂正は元の有効期間を継承し、状況変化は指定した時点で旧記録から新記録に切り替わる。`restore` は後続記録を持たない撤回済み記録だけを同じ履歴系列のまま復帰させる。
-- 通常照会を含む各記録には `temporal_kind`（`interval` / `occurrence` / `unspecified`）を付与し、単発の出来事・観測は `status: "occurred"` として継続する状態と区別する。登録時に別名が他トピックと重複した場合は `ambiguous_aliases` で通知し、物理削除済みの主張の再投入は `forgotten_claim` で拒否する。
+- 通常照会を含む各記録には `temporal_kind`（`valid_from` ありなら `interval`、なくて `occurred_at` ありなら `occurrence`、どちらもなければ `unspecified`）を付与する。単発の出来事・観測は従来の `status: "current"` から破壊的に変更し、過去の出来事は `status: "occurred"`、未来の予定は `"scheduled"` とする。通常照会（`memory_search` / `memory_get`）は `current` と `occurred` の両方を返すため、`status == "current"` だけで絞り込まないよう注意する。登録時に別名が他トピックと重複した場合は `ambiguous_aliases` で通知し、物理削除済みの主張の再投入（`record` および `correct` による置換）は `forgotten_claim` で拒否する。
 - 書き込みの応答を失ったら同じ入力と再送 UUID で再試行する。異なる内容での使い回しは `request_id_reused`、古い版への訂正は `version_conflict`。競合時は再取得して判断する。検索結果が空の場合とエラーを区別し、記録にない理由は推測しない。
 
 ### Wiki と未反映の記憶
@@ -102,9 +102,9 @@ Paimon の有無で返す記録や Wiki の扱いは変わらない。連携試�
 | `wiki-index` | トピック、Markdown 先頭の見出し、上記の状態を一覧表示。失効時は見出しを返さない |
 | `wiki-publish` | 標準入力から1ページの JSON（任意の `expected_published_at` による楽観ロック対応）を受け取り、登録版と索引を更新 |
 | `wiki-unpublish <topic>` | 指定トピックの登録版と索引を取り下げる。原記録と作業ファイルは維持 |
-| `dream-lock` / `dream-unlock <token> \| --force` | 同一データディレクトリでの Dreaming 重複実行を防ぐ排他ロックの取得と解放 |
-| `finish-dream <after> <through>` | 確認した範囲の終端、実行者、完了時刻を DB に残す（実件数で検証）。記憶の変更は発生しない |
-| `forget <id> [--chain] --reason <text>` | 本人承認に基づく物理削除。本文・履歴・FTS5・引用 Wiki・再送控えを消去し、一方向ハッシュの削除控えで復活を防ぐ |
+| `dream-lock [--ttl <sec>]` / `dream-unlock <token> \| --force` | 同一端末・同一 OS ユーザー内での Dreaming 同士の重複を防ぐ任意協力ロック（既定 TTL 1800 秒、失効時は自動回収）。日常の MCP・CLI 書き込みはブロックしない |
+| `finish-dream <after> <through>` | 確認した範囲の終端、実行者、完了時刻を DB に残す（実件数で検証。途中の忘却で `through` 自体が消えた場合は `changes` を再取得する）。記憶の変更は発生しない |
+| `forget <id> [--chain] [--dry-run \| --reason <text>]` | 本人承認に基づく不可逆な物理削除（復旧不可。事前に `backup` と `--dry-run` を推奨）。本文・履歴・FTS5・引用 Wiki・再送控えを消去し、DB 固有ソルト付きハッシュで復活を防ぐ。`--reason` には忘却対象の本文や固有名詞を書かない |
 | `check [--full]` | スキーマ、主要な表・列・トリガー、SQLite の整合性と外部キーを検査。`--full` で一時コピーに対する FTS5 整合性も検証 |
 | `backup [--output <path>]` / `restore` | 下記の DB スナップショットの作成（任意出力先指定可）と新規ディレクトリへの復元 |
 

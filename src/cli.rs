@@ -31,12 +31,13 @@ irminsul [--dir <data-directory>] <command>    Default: working directory
   alias-remove <alias> <topic>                  Remove an alias from a topic
   changes --since-last-dream                    Up to 100 changes, no acknowledgement
   finish-dream <after> <through>                Mark the reviewed range complete
-  dream-lock                                    Acquire an exclusive Dreaming lock
+  dream-lock [--ttl <seconds>]                  Acquire a cooperative Dreaming lock (default 1800s)
   dream-unlock <token> | --force                Release the exclusive Dreaming lock
   inspect <key> [--history | --at <RFC3339>]
   search <query> [--history | --at <RFC3339>]
   record | correct                              Read one MCP arguments object from stdin
-  forget <id> [--chain] --reason <text>         Physically delete memory and prevent re-import";
+  forget <id> [--chain] [--dry-run | --reason <text>]
+                                                Irreversibly delete memory (run backup first; do not put secrets in --reason)";
 
 pub fn is_command(arg: &str) -> bool {
     matches!(
@@ -72,6 +73,33 @@ pub fn is_command(arg: &str) -> bool {
     )
 }
 
+fn parse_forget<'a>(
+    args: &'a [&'a str],
+) -> Result<(&'a str, bool, bool, Option<&'a str>), SetupError> {
+    let [id, rest @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    let mut chain = false;
+    let mut dry_run = false;
+    let mut reason = None;
+    let mut iter = rest.iter();
+    while let Some(&flag) = iter.next() {
+        match flag {
+            "--chain" => chain = true,
+            "--dry-run" => dry_run = true,
+            "--reason" => {
+                let value = iter.next().ok_or("--reason requires text")?;
+                reason = Some(*value);
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
+    if !dry_run && reason.is_none() {
+        return Err("forget requires --reason <text> (or use --dry-run to preview)".into());
+    }
+    Ok((id, chain, dry_run, reason))
+}
+
 pub fn run(args: &[&str]) -> Result<Value, SetupError> {
     let (dir, args) = match args {
         ["init", dir, actor] => return workspace::initialize(Path::new(dir), actor, None),
@@ -87,6 +115,11 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
         _ => (".", args),
     };
     let dir = workspace::data_dir(Path::new(dir))?;
+    let forget_args = if matches!(args.first(), Some(&"forget")) {
+        Some(parse_forget(&args[1..])?)
+    } else {
+        None
+    };
     let writable = matches!(
         args,
         ["record" | "correct" | "wiki-publish"]
@@ -96,9 +129,8 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
                 _,
                 _
             ]
-            | ["source-relocate" | "forget", _, _, _]
-            | ["forget", _, "--chain", "--reason", _]
-    );
+            | ["source-relocate", _, _, _]
+    ) || forget_args.is_some_and(|(_, _, dry_run, _)| !dry_run);
     let mut db = workspace::open(&dir.join(workspace::DB), writable)?;
     match args {
         ["check"] => return workspace::check(&db, false),
@@ -107,7 +139,10 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
         ["backup", "--output", output] => {
             return workspace::backup(&dir, &db, Some(Path::new(output)));
         }
-        ["dream-lock"] => return workspace::dream_lock(&dir, &local_actor(&dir)?),
+        ["dream-lock"] => return workspace::dream_lock(&dir, &local_actor(&dir)?, None),
+        ["dream-lock", "--ttl", secs] => {
+            return workspace::dream_lock(&dir, &local_actor(&dir)?, Some(secs.parse()?));
+        }
         ["dream-unlock", "--force"] => {
             local_actor(&dir)?;
             return workspace::dream_unlock(&dir, None, true);
@@ -124,6 +159,9 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
             store::SCHEMA
         )
         .into());
+    }
+    if writable {
+        store::enable_wal(&db)?;
     }
     let value = match args {
         ["stats"] => dreaming::stats(&db)?,
@@ -194,11 +232,14 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
             &local_actor(&dir)?,
             serde_json::from_reader(io::stdin().lock())?,
         )?,
-        ["forget", id, "--reason", reason] => {
-            store::forget(&mut db, &local_actor(&dir)?, id.parse()?, false, reason)?
-        }
-        ["forget", id, "--chain", "--reason", reason] => {
-            store::forget(&mut db, &local_actor(&dir)?, id.parse()?, true, reason)?
+        ["forget", ..] => {
+            let (id, chain, dry_run, reason) = forget_args.expect("parsed forget args");
+            let actor = if dry_run {
+                String::new()
+            } else {
+                local_actor(&dir)?
+            };
+            store::forget(&mut db, &actor, id.parse()?, chain, dry_run, reason)?
         }
         _ => return Err(USAGE.into()),
     };

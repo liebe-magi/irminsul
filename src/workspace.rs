@@ -11,59 +11,97 @@ use uuid::Uuid;
 
 pub const DB: &str = "irminsul.sqlite3";
 const DREAM_LOCK: &str = "dreaming/lock.json";
+const DEFAULT_LOCK_TTL_SECS: i64 = 1800;
 
-pub fn dream_lock(dir: &Path, actor: &str) -> Result<Value, SetupError> {
+fn parse_lock_metadata(path: &Path) -> Option<(Value, bool)> {
+    let bytes = read_private_file(path).ok()?;
+    let current: Value = serde_json::from_slice(&bytes).ok()?;
+    let expired = current["expires_at"]
+        .as_str()
+        .and_then(|s| s.parse::<chrono::DateTime<chrono::Utc>>().ok())
+        .is_some_and(|exp| exp <= chrono::Utc::now());
+    Some((current, expired))
+}
+
+/// 競合エラーにトークンを決して含めないよう、安全な項目だけを整形する。
+fn describe_lock(path: &Path) -> String {
+    let Some((current, expired)) = parse_lock_metadata(path) else {
+        return "unreadable lock file".to_owned();
+    };
+    let actor = current["actor"].as_str().unwrap_or("unknown");
+    let pid = current["pid"].as_u64().unwrap_or(0);
+    let acquired = current["acquired_at"].as_str().unwrap_or("unknown");
+    let expires = current["expires_at"].as_str().unwrap_or("unknown");
+    let state = if expired { "expired" } else { "active" };
+    format!("actor={actor} pid={pid} acquired_at={acquired} expires_at={expires} state={state}")
+}
+
+pub fn dream_lock(dir: &Path, actor: &str, ttl_secs: Option<i64>) -> Result<Value, SetupError> {
+    let ttl = ttl_secs.unwrap_or(DEFAULT_LOCK_TTL_SECS);
+    if ttl < 0 {
+        return Err("lock ttl must be non-negative".into());
+    }
     let dreaming = dir.join("dreaming");
     if !dreaming.try_exists()? {
         private_dir(&dreaming)?;
     }
     let path = dir.join(DREAM_LOCK);
+    // 失効済みのロックだけ自動で掃除してから新規取得を試みる。
+    if path.try_exists()?
+        && let Some((_, true)) = parse_lock_metadata(&path)
+    {
+        let _ = fs::remove_file(&path);
+    }
+    let now = chrono::Utc::now();
+    let expires = now + chrono::Duration::seconds(ttl);
     let token = Uuid::new_v4().to_string();
     let payload = json!({
         "token": token,
         "actor": actor,
         "pid": std::process::id(),
-        "acquired_at": chrono::Utc::now().to_rfc3339()
+        "acquired_at": now.to_rfc3339(),
+        "expires_at": expires.to_rfc3339()
     });
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
+    // 一時ファイルへ書き切ってから原子配置し、空のロックファイルが残らないようにする。
+    let mut temp = NamedTempFile::new_in(&dreaming)?;
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        use std::io::Write;
+        temp.write_all(payload.to_string().as_bytes())?;
+        temp.as_file().sync_all()?;
     }
-    match options.open(&path) {
-        Ok(mut file) => {
-            use std::io::Write;
-            file.write_all(payload.to_string().as_bytes())?;
-            file.sync_all()?;
-            Ok(payload)
+    match temp.persist_noclobber(&path) {
+        Ok(_) => Ok(payload),
+        Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(format!("dreaming_locked ({})", describe_lock(&path)).into())
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let existing = fs::read_to_string(&path).unwrap_or_default();
-            Err(format!("dreaming_locked: {existing}").into())
-        }
-        Err(e) => Err(e.into()),
+        Err(err) => Err(err.error.into()),
     }
 }
 
 pub fn dream_unlock(dir: &Path, token: Option<&str>, force: bool) -> Result<Value, SetupError> {
     let path = dir.join(DREAM_LOCK);
-    let content = match fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(json!({"unlocked": false}));
-        }
-        Err(e) => return Err(e.into()),
-    };
+    if !path.try_exists()? {
+        return Ok(json!({"unlocked": false}));
+    }
+    let parsed = parse_lock_metadata(&path);
     if !force {
-        let current: Value = serde_json::from_str(&content)?;
+        let Some((current, _)) = &parsed else {
+            return Err("unreadable lock file; use dream-unlock --force to recover".into());
+        };
         if current["token"].as_str() != token {
             return Err(store::Error::Conflict.into());
         }
     }
     fs::remove_file(&path)?;
-    Ok(json!({"unlocked": true}))
+    let mut out = json!({"unlocked": true});
+    if force {
+        out["forced"] = json!(true);
+        if let Some((current, expired)) = parsed {
+            out["previous_actor"] = current["actor"].clone();
+            out["was_expired"] = json!(expired);
+        }
+    }
+    Ok(out)
 }
 
 pub fn data_dir(path: &Path) -> Result<PathBuf, SetupError> {
@@ -81,7 +119,7 @@ pub fn open(path: &Path, writable: bool) -> Result<Connection, SetupError> {
         OpenFlags::SQLITE_OPEN_READ_ONLY
     };
     let db = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
-    store::configure(&db, writable)?;
+    store::configure_connection(&db)?;
     Ok(db)
 }
 
@@ -145,6 +183,7 @@ fn verify(db: &Connection) -> Result<i64, SetupError> {
         db.prepare(
             "SELECT memory_id, chain_id, forgotten_at, forgotten_by, reason FROM forgotten_records LIMIT 0",
         )?;
+        db.prepare("SELECT key, value FROM forget_meta LIMIT 0")?;
         db.prepare("SELECT claim_hash, forgotten_at FROM forgotten_claims LIMIT 0")?;
     }
     let result: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
@@ -242,8 +281,18 @@ fn snapshot(db: &Connection, target: &Path, upgrade: bool) -> Result<(), SetupEr
     }
     let version = verify(&copy)?;
     verify_fts(&copy, version)?;
-    // 複製先を単一ファイルとして公開できるよう WAL を集約して解除する。
-    copy.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")?;
+    // 複製先を単一ファイルとして公開できるよう WAL を集約して解除し、成否を確認する。
+    let (busy, _, _): (i64, i64, i64) =
+        copy.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    if busy != 0 {
+        return Err("snapshot wal_checkpoint remained busy".into());
+    }
+    let mode: String = copy.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("delete") {
+        return Err(format!("failed to switch snapshot journal_mode to delete: {mode}").into());
+    }
     drop(copy);
     temp.as_file().sync_all()?;
     temp.persist_noclobber(target)?;
@@ -272,10 +321,16 @@ pub fn backup(dir: &Path, db: &Connection, output: Option<&Path>) -> Result<Valu
                 data_dir(path)?.join(backup_filename())
             } else {
                 let parent = path.parent().ok_or("expected a valid backup output path")?;
-                let parent = data_dir(if parent.as_os_str().is_empty() {
+                let parent_path = if parent.as_os_str().is_empty() {
                     Path::new(".")
                 } else {
                     parent
+                };
+                let parent = data_dir(parent_path).map_err(|e| {
+                    format!(
+                        "backup output parent directory {} is not accessible: {e}",
+                        parent_path.display()
+                    )
                 })?;
                 let name = path
                     .file_name()

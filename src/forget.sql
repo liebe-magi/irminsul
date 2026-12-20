@@ -12,7 +12,13 @@ CREATE TABLE forgotten_records (
     reason TEXT NOT NULL
 ) STRICT;
 
--- 同じ主張の再抽出・再送による復活を防ぐ一方向ハッシュ。本文は保持しない。
+-- DB 固有のランダムソルト等のメタデータ。
+CREATE TABLE forget_meta (
+    key TEXT PRIMARY KEY NOT NULL,
+    value BLOB NOT NULL
+) STRICT;
+
+-- 同じ主張の再抽出・再送による復活を防ぐ DB 固有ソルト付き一方向ハッシュ。本文は保持しない。
 CREATE TABLE forgotten_claims (
     claim_hash TEXT PRIMARY KEY NOT NULL CHECK(length(claim_hash) = 64),
     forgotten_at TEXT NOT NULL

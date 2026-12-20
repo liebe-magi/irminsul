@@ -33,21 +33,38 @@ pub(crate) type Result<T> = std::result::Result<T, Error>;
 pub const SCHEMA: i64 = 5;
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-pub fn configure(db: &Connection, writable: bool) -> Result<()> {
+/// DB ヘッダを書き換えずに接続オプション（待機時間と外部キー制約）だけを設定する。
+pub fn configure_connection(db: &Connection) -> Result<()> {
     db.busy_timeout(BUSY_TIMEOUT)?;
     db.execute_batch("PRAGMA foreign_keys = ON;")?;
-    if writable {
-        db.execute_batch("PRAGMA journal_mode = WAL;")?;
+    Ok(())
+}
+
+/// 書き込み可能かつスキーマ適合が確定した DB に対して WAL モードを有効化し、結果を確認する。
+pub fn enable_wal(db: &Connection) -> Result<()> {
+    let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") && !mode.eq_ignore_ascii_case("memory") {
+        return Err(Error::Storage(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some(format!("failed to enable WAL mode: {mode}")),
+        )));
     }
     Ok(())
 }
 
 pub fn migrate(db: &mut Connection) -> Result<()> {
-    configure(db, true)?;
+    configure_connection(db)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version = tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?;
     if !(0..=SCHEMA).contains(&version) {
         return Err(Error::Schema);
+    }
+    if version == 0 {
+        let objects: i64 =
+            tx.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
+        if objects != 0 {
+            return Err(Error::Schema);
+        }
     }
     if version < 1 {
         tx.execute_batch(include_str!("schema.sql"))?;
@@ -65,6 +82,7 @@ pub fn migrate(db: &mut Connection) -> Result<()> {
         tx.execute_batch(include_str!("forget.sql"))?;
     }
     tx.commit()?;
+    enable_wal(db)?;
     Ok(())
 }
 
@@ -161,12 +179,13 @@ impl Entry<'_> {
                 self.chain.unwrap_or(&id)
             ],
         )?;
-        let kind = temporal_kind(self.start.as_deref(), self.fact.occurred_at.is_some());
+        let occurred_nanos = self.fact.occurred_at.map(timestamp);
+        let kind = temporal_kind(self.start.as_deref(), occurred_nanos.is_some());
         let state = status(
             false,
             self.end.as_deref(),
             self.start.as_deref(),
-            self.fact.occurred_at.is_some(),
+            occurred_nanos.as_deref(),
             now,
         );
         Ok(json!({"id": id, "version": 1, "status": state, "temporal_kind": kind}))
@@ -183,11 +202,18 @@ fn temporal_kind(start: Option<&str>, has_occurred_at: bool) -> &'static str {
     }
 }
 
+fn fact_occurred_at_nanos(fact: &Value) -> Option<String> {
+    fact["occurred_at"]
+        .as_str()
+        .and_then(|s| s.parse::<DateTime<Utc>>().ok())
+        .map(timestamp)
+}
+
 fn status(
     withdrawn: bool,
     end: Option<&str>,
     start: Option<&str>,
-    has_occurred_at: bool,
+    occurred_nanos: Option<&str>,
     now: &str,
 ) -> &'static str {
     if withdrawn {
@@ -196,24 +222,69 @@ fn status(
         "ended"
     } else if start.is_some_and(|t| t > now) {
         "scheduled"
-    } else if start.is_none() && has_occurred_at {
-        "occurred"
+    } else if start.is_none() {
+        match occurred_nanos {
+            Some(at) if at > now => "scheduled",
+            Some(_) => "occurred",
+            None => "current",
+        }
     } else {
         "current"
     }
 }
 
-fn claim_hash(topic: &str, searchable: &str) -> String {
-    let digest = Sha256::new()
-        .chain_update(b"claim\0")
-        .chain_update(topic.as_bytes())
-        .chain_update(b"\0")
-        .chain_update(searchable.as_bytes())
-        .finalize();
-    format!("{digest:x}")
+fn load_claim_salt(tx: &Connection) -> Result<Option<Vec<u8>>> {
+    Ok(tx
+        .query_row(
+            "SELECT value FROM forget_meta WHERE key='claim_salt'",
+            [],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .optional()?)
+}
+
+fn ensure_claim_salt(tx: &Connection) -> Result<Vec<u8>> {
+    if let Some(salt) = load_claim_salt(tx)? {
+        return Ok(salt);
+    }
+    let mut salt = Vec::with_capacity(32);
+    salt.extend_from_slice(Uuid::new_v4().as_bytes());
+    salt.extend_from_slice(Uuid::new_v4().as_bytes());
+    tx.execute(
+        "INSERT INTO forget_meta(key, value) VALUES ('claim_salt', ?1)",
+        [&salt],
+    )?;
+    Ok(salt)
+}
+
+fn claim_hash(
+    salt: &[u8],
+    topic: &str,
+    searchable: &str,
+    valid_from: Option<&str>,
+    occurred_at: Option<&str>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(salt);
+    hasher.update(b"\0claim\0");
+    hasher.update(topic.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(searchable.as_bytes());
+    hasher.update(b"\0");
+    if let Some(start) = valid_from {
+        hasher.update(b"start:");
+        hasher.update(start.as_bytes());
+    }
+    hasher.update(b"\0");
+    if let Some(at) = occurred_at {
+        hasher.update(b"at:");
+        hasher.update(at.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 fn document_claim_hash(
+    salt: &[u8],
     doc_id: &str,
     topic: &str,
     searchable: &str,
@@ -222,7 +293,8 @@ fn document_claim_hash(
     occurred_at: Option<&str>,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"doc\0");
+    hasher.update(salt);
+    hasher.update(b"\0doc\0");
     hasher.update(doc_id.as_bytes());
     hasher.update(b"\0");
     hasher.update(topic.as_bytes());
@@ -234,11 +306,55 @@ fn document_claim_hash(
     if let Some(start) = valid_from {
         hasher.update(b"start:");
         hasher.update(start.as_bytes());
-    } else if let Some(at) = occurred_at {
+    }
+    hasher.update(b"\0");
+    if let Some(at) = occurred_at {
         hasher.update(b"at:");
         hasher.update(at.as_bytes());
     }
     format!("{:x}", hasher.finalize())
+}
+
+fn check_not_forgotten(
+    tx: &Connection,
+    topic: &str,
+    fact: &Fact,
+    valid_from: Option<&str>,
+) -> Result<()> {
+    let schema_version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if schema_version < 5 {
+        return Ok(());
+    }
+    let Some(salt) = load_claim_salt(tx)? else {
+        return Ok(());
+    };
+    let searchable = normalize(&fact.text);
+    let occurred_at = fact.occurred_at.map(fact_time);
+    let base_hash = claim_hash(
+        &salt,
+        topic,
+        &searchable,
+        valid_from,
+        occurred_at.as_deref(),
+    );
+    let doc_hash = fact.source.document.as_ref().map(|doc| {
+        document_claim_hash(
+            &salt,
+            &doc.id.to_string(),
+            topic,
+            &searchable,
+            &fact.source.reference,
+            valid_from,
+            occurred_at.as_deref(),
+        )
+    });
+    if tx
+        .prepare("SELECT 1 FROM forgotten_claims WHERE claim_hash=?1 OR claim_hash=?2")?
+        .exists(params![base_hash, doc_hash.as_deref().unwrap_or("")])?
+    {
+        return Err(Error::Forgotten);
+    }
+    Ok(())
 }
 
 pub fn record(db: &mut Connection, actor: &str, req: Record) -> Result<Value> {
@@ -249,25 +365,7 @@ pub fn record(db: &mut Connection, actor: &str, req: Record) -> Result<Value> {
         let searchable = normalize(&req.fact.text);
         let valid_from = req.valid_from.map(timestamp);
         let occurred_at = req.fact.occurred_at.map(fact_time);
-        let base_hash = claim_hash(&topic, &searchable);
-        let doc_hash = req.fact.source.document.as_ref().map(|doc| {
-            document_claim_hash(
-                &doc.id.to_string(),
-                &topic,
-                &searchable,
-                &req.fact.source.reference,
-                valid_from.as_deref(),
-                occurred_at.as_deref(),
-            )
-        });
-        let schema_version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if schema_version >= 5
-            && tx
-                .prepare("SELECT 1 FROM forgotten_claims WHERE claim_hash=?1 OR claim_hash=?2")?
-                .exists(params![base_hash, doc_hash.as_deref().unwrap_or("")])?
-        {
-            return Err(Error::Forgotten);
-        }
+        check_not_forgotten(tx, &topic, &req.fact, valid_from.as_deref())?;
         // 別の実行で同じ主張を再抽出しても、撤回済みの記憶まで復活させない。
         if let Some(doc) = &req.fact.source.document
             && tx
@@ -347,6 +445,9 @@ pub fn rename_topic(db: &mut Connection, old: &str, new: &str) -> Result<Value> 
         || tx
             .prepare("SELECT 1 FROM wiki_pages WHERE topic=?1")?
             .exists([&new])?
+        || tx
+            .prepare("SELECT 1 FROM aliases WHERE alias=?1 AND topic<>?2")?
+            .exists(params![new, old])?
     {
         return Err(Error::Conflict);
     }
@@ -365,6 +466,19 @@ pub fn rename_topic(db: &mut Connection, old: &str, new: &str) -> Result<Value> 
         "INSERT OR IGNORE INTO aliases(alias, topic) VALUES (?1, ?2)",
         params![old, new],
     )?;
+    let alias_kept = tx
+        .prepare("SELECT 1 FROM aliases WHERE alias=?1 AND topic=?2")?
+        .exists(params![old, new])?;
+    let ambiguous_aliases: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT a.alias FROM aliases a
+             WHERE a.topic=?1
+               AND EXISTS (SELECT 1 FROM aliases b WHERE b.alias=a.alias AND b.topic<>?1)
+             ORDER BY a.alias",
+        )?;
+        stmt.query_map([&new], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
     let wiki: Option<(String, String, String, String, String)> = tx
         .query_row(
             "SELECT markdown, questions, searchable, published_at, published_by
@@ -400,13 +514,17 @@ pub fn rename_topic(db: &mut Connection, old: &str, new: &str) -> Result<Value> 
             false
         };
     tx.commit()?;
-    Ok(json!({
+    let mut result = json!({
         "old_topic": old,
         "new_topic": new,
         "records": records,
         "wiki_moved": wiki_moved,
-        "alias_kept": old
-    }))
+        "alias_kept": if alias_kept { Value::String(old) } else { Value::Null }
+    });
+    if !ambiguous_aliases.is_empty() {
+        result["ambiguous_aliases"] = json!(ambiguous_aliases);
+    }
+    Ok(result)
 }
 
 pub fn remove_alias(db: &mut Connection, alias: &str, topic: &str) -> Result<Value> {
@@ -423,17 +541,32 @@ pub fn remove_alias(db: &mut Connection, alias: &str, topic: &str) -> Result<Val
     Ok(json!({"alias": alias, "topic": topic, "removed": removed}))
 }
 
+const FORGET_NOT_DELETED: &[&str] = &[
+    "sources/ 配下の原本ファイル",
+    "作成済みのバックアップファイル（backups/ および外部保存先）",
+    "wiki/・dreaming/ 配下のローカル作業ファイル",
+    "wiki_sources に紐づかない自由文の Wiki 言及（必要なら search で確認し wiki-unpublish で取り下げ）",
+    "P.A.I.M.O.N プロファイル内の索引・作業メモ・生成物、クライアントの標準メモリ・会話履歴",
+];
+
 pub fn forget(
     db: &mut Connection,
     actor: &str,
     id: Uuid,
     chain: bool,
-    reason: &str,
+    dry_run: bool,
+    reason: Option<&str>,
 ) -> Result<Value> {
-    check(reason)?;
+    if !dry_run {
+        check(reason.unwrap_or(""))?;
+    }
     let now = timestamp(Utc::now());
     let id_str = id.to_string();
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = if dry_run {
+        db.transaction_with_behavior(TransactionBehavior::Deferred)?
+    } else {
+        db.transaction_with_behavior(TransactionBehavior::Immediate)?
+    };
     let target_chain: String = tx
         .query_row(
             "SELECT chain_id FROM memories WHERE id=?1",
@@ -489,59 +622,29 @@ pub fn forget(
     };
 
     let target_ids: Vec<String> = targets.iter().map(|t| t.0.clone()).collect();
+    let target_ids_json = serde_json::to_string(&target_ids)?;
     let target_topics: std::collections::HashSet<String> =
         targets.iter().map(|t| t.1.clone()).collect();
+    let chain_total: i64 = tx.query_row(
+        "SELECT count(*) FROM memories WHERE chain_id=?1",
+        [&target_chain],
+        |r| r.get(0),
+    )?;
+    let remaining_chain_records = chain_total - (target_ids.len() as i64);
 
-    // 1. 削除対象を引用する登録版 Wiki を取り下げ、本文・FTS5 索引に痕跡を残さない。
+    // 1. 削除対象を引用する登録版 Wiki を列挙する。
     let mut unpublished_wiki = Vec::new();
     {
         let mut stmt = tx.prepare(
             "SELECT DISTINCT topic FROM wiki_sources
              WHERE memory_id IN (SELECT value FROM json_each(?1)) ORDER BY topic",
         )?;
-        for topic in stmt.query_map([serde_json::to_string(&target_ids)?], |r| {
-            r.get::<_, String>(0)
-        })? {
+        for topic in stmt.query_map([&target_ids_json], |r| r.get::<_, String>(0))? {
             unpublished_wiki.push(topic?);
         }
     }
-    for topic in &unpublished_wiki {
-        tx.execute("DELETE FROM wiki_pages WHERE topic=?1", [topic])?;
-    }
 
-    // 2. 本文を保持しない削除控え（Tombstone）と復活防止ハッシュを保存する。
-    for (mem_id, topic, searchable, fact_json, valid_from, _, chain_id) in &targets {
-        tx.execute(
-            "INSERT OR REPLACE INTO forgotten_records(memory_id, chain_id, forgotten_at, forgotten_by, reason)
-             VALUES (?1,?2,?3,?4,?5)",
-            params![mem_id, chain_id, now, actor, reason],
-        )?;
-        let base_hash = claim_hash(topic, searchable);
-        tx.execute(
-            "INSERT OR IGNORE INTO forgotten_claims(claim_hash, forgotten_at) VALUES (?1,?2)",
-            params![base_hash, now],
-        )?;
-        let fact: Value = serde_json::from_str(fact_json)?;
-        if let Some(doc_id) = fact["source"]["document"]["id"].as_str() {
-            let reference = fact["source"]["reference"].as_str().unwrap_or("");
-            let occurred = fact["occurred_at"].as_str();
-            let doc_hash = document_claim_hash(
-                doc_id,
-                topic,
-                searchable,
-                reference,
-                valid_from.as_deref(),
-                occurred,
-            );
-            tx.execute(
-                "INSERT OR IGNORE INTO forgotten_claims(claim_hash, forgotten_at) VALUES (?1,?2)",
-                params![doc_hash, now],
-            )?;
-        }
-    }
-
-    // 3. dream_runs の外部キー参照を壊さずに dream_changes から対象行を除去する。
-    let target_ids_json = serde_json::to_string(&target_ids)?;
+    // 影響を受ける dream_runs を列挙する。
     let affected_runs: Vec<(i64, String, String)> = {
         let mut stmt = tx.prepare(
             "SELECT through_seq, actor, completed_at FROM dream_runs
@@ -555,11 +658,76 @@ pub fn forget(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
+
+    if dry_run {
+        let affected_seqs: Vec<i64> = affected_runs.iter().map(|(seq, _, _)| *seq).collect();
+        return Ok(json!({
+            "dry_run": true,
+            "irreversible": true,
+            "warning": "物理削除は不可逆で復旧できません。実行前に irminsul backup でバックアップを取得し、--reason には忘却対象の本文や固有名詞を書かないでください。",
+            "target_ids": target_ids,
+            "remaining_chain_records": remaining_chain_records,
+            "unpublished_wiki_topics": unpublished_wiki,
+            "affected_dream_runs": affected_seqs,
+            "not_deleted": FORGET_NOT_DELETED
+        }));
+    }
+
+    let reason = reason.expect("validated non-empty reason");
+    // 生存レコードの引用が混ざる Wiki も本文混入防止のためページごと取り下げる（ON DELETE CASCADE で wiki_sources も除去）。
+    for topic in &unpublished_wiki {
+        tx.execute("DELETE FROM wiki_pages WHERE topic=?1", [topic])?;
+    }
+
+    // 2. DB 固有ソルト付きの一方向ハッシュと監査控えを保存する（本文・トピック名は複製しない）。
+    let salt = ensure_claim_salt(&tx)?;
+    for (mem_id, topic, searchable, fact_json, valid_from, _, chain_id) in &targets {
+        tx.execute(
+            "INSERT OR REPLACE INTO forgotten_records(memory_id, chain_id, forgotten_at, forgotten_by, reason)
+             VALUES (?1,?2,?3,?4,?5)",
+            params![mem_id, chain_id, now, actor, reason],
+        )?;
+        let fact: Value = serde_json::from_str(fact_json)?;
+        let occurred = fact["occurred_at"]
+            .as_str()
+            .and_then(|s| s.parse::<DateTime<Utc>>().ok())
+            .map(fact_time);
+        let base_hash = claim_hash(
+            &salt,
+            topic,
+            searchable,
+            valid_from.as_deref(),
+            occurred.as_deref(),
+        );
+        tx.execute(
+            "INSERT OR IGNORE INTO forgotten_claims(claim_hash, forgotten_at) VALUES (?1,?2)",
+            params![base_hash, now],
+        )?;
+        if let Some(doc_id) = fact["source"]["document"]["id"].as_str() {
+            let reference = fact["source"]["reference"].as_str().unwrap_or("");
+            let doc_hash = document_claim_hash(
+                &salt,
+                doc_id,
+                topic,
+                searchable,
+                reference,
+                valid_from.as_deref(),
+                occurred.as_deref(),
+            );
+            tx.execute(
+                "INSERT OR IGNORE INTO forgotten_claims(claim_hash, forgotten_at) VALUES (?1,?2)",
+                params![doc_hash, now],
+            )?;
+        }
+    }
+
+    // 3. dream_runs の外部キー参照を壊さずに dream_changes から対象行を除去する。
+    let mut adjusted_dream_runs = Vec::new();
     for (seq, run_actor, completed_at) in affected_runs {
         tx.execute("DELETE FROM dream_runs WHERE through_seq=?1", [seq])?;
         let fallback: Option<i64> = tx.query_row(
             "SELECT max(seq) FROM dream_changes
-                 WHERE seq < ?1 AND memory_id NOT IN (SELECT value FROM json_each(?2))",
+             WHERE seq < ?1 AND memory_id NOT IN (SELECT value FROM json_each(?2))",
             params![seq, target_ids_json],
             |r| r.get(0),
         )?;
@@ -570,6 +738,7 @@ pub fn forget(
                 params![fallback_seq, run_actor, completed_at],
             )?;
         }
+        adjusted_dream_runs.push(json!({"removed_seq": seq, "fallback_seq": fallback}));
     }
     tx.execute(
         "DELETE FROM dream_changes WHERE memory_id IN (SELECT value FROM json_each(?1))",
@@ -613,31 +782,60 @@ pub fn forget(
     }
 
     tx.commit()?;
-    // 自由領域・WAL に残る削除済みバイト列も物理的に消去する。
-    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
 
-    Ok(json!({
+    // コミット済みの削除を偽の失敗にしないよう、自由領域・WAL の物理回収は成否を構造化して返す。
+    let mut warnings = Vec::new();
+    let mut compacted = true;
+    match db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    }) {
+        Ok((0, _, _)) => {}
+        Ok((busy, _, _)) => {
+            compacted = false;
+            warnings.push(format!(
+                "wal_checkpoint remained busy ({busy}); close other MCP/CLI connections and run VACUUM to purge WAL pages"
+            ));
+        }
+        Err(err) => {
+            compacted = false;
+            warnings.push(format!("wal_checkpoint failed after commit: {err}"));
+        }
+    }
+    if compacted && let Err(err) = db.execute_batch("VACUUM;") {
+        compacted = false;
+        warnings.push(format!(
+            "VACUUM failed after commit ({err}); close other connections and run VACUUM to purge unallocated pages"
+        ));
+    }
+
+    let mut out = json!({
+        "irreversible": true,
         "forgotten_ids": target_ids,
+        "remaining_chain_records": remaining_chain_records,
         "unpublished_wiki_topics": unpublished_wiki,
+        "adjusted_dream_runs": adjusted_dream_runs,
         "removed_receipts": removed_receipts,
         "removed_aliases": removed_aliases,
-        "not_deleted": [
-            "sources/ 配下の原本ファイル",
-            "作成済みのバックアップファイル（backups/ および外部保存先）",
-            "wiki/・dreaming/ 配下のローカル作業ファイル",
-            "P.A.I.M.O.N プロファイル内の索引・作業メモ・生成物、クライアントの標準メモリ・会話履歴"
-        ]
-    }))
+        "compacted": compacted,
+        "not_deleted": FORGET_NOT_DELETED
+    });
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
+    Ok(out)
 }
 
 pub fn correct(db: &mut Connection, actor: &str, req: Correct) -> Result<Value> {
     write(db, actor, req.request_id, &req, |tx| {
         check(&req.reason)?;
         let id = req.id.to_string();
-        let (topic, version, start, end, chain, withdrawn, has_occurred_at) = tx
+        let (topic, version, start, end, chain, withdrawn, old_fact_json) = tx
             .query_row(
-                "SELECT topic, version, valid_from, valid_until, chain_id, withdrawn,
-                        json_extract(fact, '$.occurred_at') IS NOT NULL
+                "SELECT topic, version, valid_from, valid_until, chain_id, withdrawn, fact
              FROM memories WHERE id=?1",
                 [&id],
                 |r| {
@@ -648,12 +846,14 @@ pub fn correct(db: &mut Connection, actor: &str, req: Correct) -> Result<Value> 
                         r.get::<_, Option<String>>(3)?,
                         r.get::<_, String>(4)?,
                         r.get::<_, bool>(5)?,
-                        r.get::<_, bool>(6)?,
+                        r.get::<_, String>(6)?,
                     ))
                 },
             )
             .optional()?
             .ok_or(Error::Missing)?;
+        let old_fact: Value = serde_json::from_str(&old_fact_json)?;
+        let old_occurred_nanos = fact_occurred_at_nanos(&old_fact);
         let restoring = matches!(req.revision, Revision::Restore { .. });
         if version != req.version || withdrawn != restoring {
             return Err(Error::Conflict);
@@ -685,6 +885,9 @@ pub fn correct(db: &mut Connection, actor: &str, req: Correct) -> Result<Value> 
             Revision::Restore { source } => ("restore", source, None),
         };
         validate_source(tx, source)?;
+        if let Some(fact) = next {
+            check_not_forgotten(tx, &topic, fact, new_start.as_deref())?;
+        }
         let revision = json!({"kind":kind,"reason":req.reason,"source":source,"by":actor,"at":now});
         let withdrawn = matches!(
             req.revision,
@@ -708,14 +911,18 @@ pub fn correct(db: &mut Connection, actor: &str, req: Correct) -> Result<Value> 
                 .insert(tx, actor, &now)
             })
             .transpose()?;
+        let old_kind = temporal_kind(start.as_deref(), old_occurred_nanos.is_some());
         let state = status(
             withdrawn,
             old_end.as_deref(),
             start.as_deref(),
-            has_occurred_at,
+            old_occurred_nanos.as_deref(),
             &now,
         );
-        Ok(json!({"old": {"id": id, "version": version+1, "status": state}, "new": new}))
+        Ok(json!({
+            "old": {"id": id, "version": version+1, "status": state, "temporal_kind": old_kind},
+            "new": new
+        }))
     })
 }
 
@@ -824,13 +1031,13 @@ pub(crate) fn read_records(
         let start = r.get::<_, Option<String>>(3)?;
         let end = r.get::<_, Option<String>>(4)?;
         let fact: Value = serde_json::from_str(&r.get::<_, String>(2)?)?;
-        let has_occurred_at = !fact["occurred_at"].is_null();
-        let kind = temporal_kind(start.as_deref(), has_occurred_at);
+        let occurred_nanos = fact_occurred_at_nanos(&fact);
+        let kind = temporal_kind(start.as_deref(), occurred_nanos.is_some());
         let status = status(
             r.get(8)?,
             end.as_deref(),
             start.as_deref(),
-            has_occurred_at,
+            occurred_nanos.as_deref(),
             when,
         );
         let id: String = r.get(0)?;

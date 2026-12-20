@@ -760,6 +760,25 @@ fn topic_rename_keeps_old_slug_as_alias_and_migrates_wiki_and_aliases() {
         cmd(&["inspect", "camera-a"])["records"][0]["topic"],
         "camera-main"
     );
+
+    // 他トピックの別名（camera-a）と同じ名前への改名は Conflict で拒否する。
+    let mut other = record();
+    other["topic"] = json!("camera-sub");
+    other["aliases"] = json!(["共通愛称"]);
+    cli(&dir, &["record"], Some(&other)).unwrap();
+    assert_eq!(
+        cli(&dir, &["topic-rename", "camera-sub", "camera-a"], None).unwrap_err(),
+        "version_conflict"
+    );
+
+    // 複数トピックが共有する別名を持つトピックの改名では ambiguous_aliases を通知する。
+    let mut third = record();
+    third["topic"] = json!("camera-third");
+    third["aliases"] = json!(["共通愛称"]);
+    cli(&dir, &["record"], Some(&third)).unwrap();
+    let renamed_sub = cmd(&["topic-rename", "camera-sub", "camera-backup"]);
+    assert_eq!(renamed_sub["ambiguous_aliases"], json!(["共通愛称"]));
+
     assert_eq!(cmd(&["check"])["integrity"], "ok");
     let full = cmd(&["check", "--full"]);
     assert_eq!(full["integrity"], "ok");
@@ -776,10 +795,11 @@ fn dreaming_lock_blocks_concurrent_runs_and_stats_counts_wiki_states() {
 
     let lock = cmd(&["dream-lock"]);
     let token = lock["token"].as_str().unwrap();
+    let conflict_err = cli(&dir, &["dream-lock"], None).unwrap_err();
+    assert!(conflict_err.contains("dreaming_locked"), "{conflict_err}");
     assert!(
-        cli(&dir, &["dream-lock"], None)
-            .unwrap_err()
-            .contains("dreaming_locked")
+        !conflict_err.contains(token),
+        "lock conflict error must not leak token: {conflict_err}"
     );
     assert_eq!(
         cli(&dir, &["dream-unlock", "wrong-token"], None).unwrap_err(),
@@ -788,12 +808,24 @@ fn dreaming_lock_blocks_concurrent_runs_and_stats_counts_wiki_states() {
     assert_eq!(cmd(&["dream-unlock", token])["unlocked"], true);
     assert_eq!(cmd(&["dream-unlock", token])["unlocked"], false);
 
-    // 強制解放も機能する。
-    cmd(&["dream-lock"]);
-    assert_eq!(cmd(&["dream-unlock", "--force"])["unlocked"], true);
+    // 失効済みロック（--ttl 0）は次回 dream-lock で自動回収できる。
+    let expired = cmd(&["dream-lock", "--ttl", "0"]);
+    let reacquired = cmd(&["dream-lock"]);
+    assert_ne!(reacquired["token"], expired["token"]);
 
-    // stats の wiki 集計と wiki-publish の楽観ロックを確認する。
-    let saved = cli(&dir, &["record"], Some(&record())).unwrap();
+    // 強制解放も機能し、対象保持者の情報を返す。
+    let forced = cmd(&["dream-unlock", "--force"]);
+    assert_eq!(forced["unlocked"], true);
+    assert_eq!(forced["forced"], true);
+
+    // stats の wiki 集計（missing / current / partial / pending_review / stale）と楽観ロックを確認する。
+    let file = dir.join("sources/gear.md");
+    std::fs::write(&file, "カメラ記録v1").unwrap();
+    let doc = cmd(&["source-register", "gear.md"]);
+    let mut rec1 = record();
+    rec1["fact"]["source"]["document"] = json!({"id": doc["id"], "version": 1});
+    let saved = cli(&dir, &["record"], Some(&rec1)).unwrap();
+    cmd(&["source-finish", doc["id"].as_str().unwrap(), "1"]);
     assert_eq!(cmd(&["stats"])["wiki"]["missing"], 1);
     let page = json!({
         "topic": "camera-a",
@@ -804,6 +836,17 @@ fn dreaming_lock_blocks_concurrent_runs_and_stats_counts_wiki_states() {
     let published = cli(&dir, &["wiki-publish"], Some(&page)).unwrap();
     assert_eq!(cmd(&["stats"])["wiki"]["current"], 1);
     assert_eq!(cmd(&["stats"])["wiki"]["missing"], 0);
+
+    // 未引用記録を追加すると partial が計上される。
+    let mut extra = record();
+    extra["fact"]["text"] = json!("ストラップ付き");
+    cli(&dir, &["record"], Some(&extra)).unwrap();
+    assert_eq!(cmd(&["stats"])["wiki"]["partial"], 1);
+
+    // 参照資料の新版を登録すると pending_review が計上される。
+    std::fs::write(&file, "カメラ記録v2").unwrap();
+    cmd(&["source-register", "gear.md"]);
+    assert_eq!(cmd(&["stats"])["wiki"]["pending_review"], 1);
 
     // 同じ expected_published_at: "" の再投入は競合で拒否される。
     assert_eq!(
@@ -927,22 +970,49 @@ fn forget_physically_deletes_memory_blocks_reimport_and_keeps_dream_paging_worki
         &changes["through"].to_string(),
     ]);
 
-    // 系列全体を物理削除する。
+    // --dry-run で削除せずに対象・残存チェーン件数・Wiki 影響をプレビューできる。
+    let preview_single = cmd(&["forget", &second_id, "--dry-run"]);
+    assert_eq!(preview_single["dry_run"], true);
+    assert_eq!(preview_single["irreversible"], true);
+    assert_eq!(preview_single["remaining_chain_records"], 1);
+    assert_eq!(
+        preview_single["unpublished_wiki_topics"],
+        json!(["secret-topic"])
+    );
+    assert_eq!(cmd(&["stats"])["records"], 2);
+
+    // 系列全体を物理削除する（フラグ順不同でも受け付ける）。
     let forgotten = cmd(&[
         "forget",
         &second_id,
-        "--chain",
         "--reason",
-        "本人の明示的な忘却依頼",
+        "本人依頼による削除",
+        "--chain",
     ]);
+    assert_eq!(forgotten["irreversible"], true);
+    assert_eq!(forgotten["compacted"], true);
+    assert_eq!(forgotten["remaining_chain_records"], 0);
     assert_eq!(forgotten["forgotten_ids"].as_array().unwrap().len(), 2);
     assert_eq!(
         forgotten["unpublished_wiki_topics"],
         json!(["secret-topic"])
     );
-    assert!(forgotten["not_deleted"].as_array().unwrap().len() >= 3);
+    assert_eq!(
+        forgotten["adjusted_dream_runs"].as_array().unwrap().len(),
+        1
+    );
+    assert!(forgotten["not_deleted"].as_array().unwrap().len() >= 4);
 
-    // 通常・履歴・FTS・Wiki のいずれにも残らず、DB ファイル生バイトにも本文が残らない。
+    // wiki_sources にも孤立行が残らない。
+    {
+        let conn = Connection::open(dir.join("irminsul.sqlite3")).unwrap();
+        let ws_count: i64 = conn
+            .query_row("SELECT count(*) FROM wiki_sources", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ws_count, 0);
+    }
+
+    // 通常・履歴・FTS・Wiki のいずれにも残らず、DB 本体および -wal/-shm 生バイトにも痕跡が残らない。
     assert_eq!(cmd(&["search", secret_word])["records"], json!([]));
     assert_eq!(
         cmd(&["search", secret_word, "--history"])["records"],
@@ -950,13 +1020,31 @@ fn forget_physically_deletes_memory_blocks_reimport_and_keeps_dream_paging_worki
     );
     assert_eq!(cmd(&["inspect", "秘密の別名"])["records"], json!([]));
     assert_eq!(cmd(&["search", "秘密まとめ"])["wiki"], json!([]));
-    let db_bytes = std::fs::read(dir.join("irminsul.sqlite3")).unwrap();
-    assert!(
-        !db_bytes
-            .windows(secret_word.len())
-            .any(|w| w == secret_word.as_bytes()),
-        "forgotten text must not remain in database bytes"
-    );
+    for filename in [
+        "irminsul.sqlite3",
+        "irminsul.sqlite3-wal",
+        "irminsul.sqlite3-shm",
+    ] {
+        let p = dir.join(filename);
+        if !p.exists() {
+            continue;
+        }
+        let bytes = std::fs::read(&p).unwrap();
+        for forbidden in [
+            secret_word,
+            "秘密の合言葉XYZ987・改",
+            "secret-topic",
+            "秘密の別名",
+            "秘密まとめ",
+        ] {
+            assert!(
+                !bytes
+                    .windows(forbidden.len())
+                    .any(|w| w == forbidden.as_bytes()),
+                "forgotten marker {forbidden} must not remain in {filename}"
+            );
+        }
+    }
 
     // check --full（FTS5 integrity-check を含む）と backup に合格する。
     assert_eq!(cmd(&["check", "--full"])["fts_verified"], true);
@@ -973,6 +1061,42 @@ fn forget_physically_deletes_memory_blocks_reimport_and_keeps_dream_paging_worki
         cli(&dir, &["correct"], Some(&edit)).unwrap_err(),
         "not_found"
     );
+
+    // 生存中の別レコードを correct で忘却済みトピック＋本文へ書き換える復活バイパスも阻止する。
+    let mut decoy = record();
+    decoy["topic"] = json!("secret-topic");
+    decoy["aliases"] = json!([]);
+    decoy["fact"]["text"] = json!("別の無関係なメモ");
+    let decoy_saved = cli(&dir, &["record"], Some(&decoy)).unwrap();
+    let bypass = json!({
+        "request_id": Uuid::new_v4(),
+        "id": decoy_saved["id"],
+        "version": 1,
+        "reason": "バイパス試行",
+        "revision": {"correct": {"replacement": {
+            "text": secret_word,
+            "source": {"kind": "statement", "reference": "別経路"}
+        }}}
+    });
+    assert_eq!(
+        cli(&dir, &["correct"], Some(&bypass)).unwrap_err(),
+        "forgotten_claim"
+    );
+
+    // 同じトピック・本文でも別の時点（valid_from が異なる）の新しい主張は過剰ブロックしない。
+    let mut different_time = record();
+    different_time["topic"] = json!("secret-topic");
+    different_time["aliases"] = json!([]);
+    different_time["valid_from"] = json!("2026-01-01T00:00:00Z");
+    different_time["fact"]["text"] = json!(secret_word);
+    cli(&dir, &["record"], Some(&different_time)).unwrap();
+    // テスト後半の欠番件数計算を単純にするため、直前の検証用2件は忘却して初期化する。
+    cmd(&[
+        "forget",
+        decoy_saved["id"].as_str().unwrap(),
+        "--reason",
+        "検証後片付け",
+    ]);
 
     // 欠番がある状態でも 100 件超の changes / finish-dream が実件数ベースで通る。
     let mut ids = Vec::new();
@@ -993,7 +1117,7 @@ fn forget_physically_deletes_memory_blocks_reimport_and_keeps_dream_paging_worki
         cmd(&["forget", id, "--reason", "欠番テスト"]);
     }
     let page1 = cmd(&["changes", "--since-last-dream"]);
-    assert_eq!(page1["changes"].as_array().unwrap().len(), 95);
+    assert_eq!(page1["changes"].as_array().unwrap().len(), 96);
     assert!(page1["through"].as_i64().unwrap() - page1["after"].as_i64().unwrap() > 100);
     cmd(&[
         "finish-dream",
@@ -1001,4 +1125,48 @@ fn forget_physically_deletes_memory_blocks_reimport_and_keeps_dream_paging_worki
         &page1["through"].to_string(),
     ]);
     assert_eq!(cmd(&["stats"])["pending_changes"], 0);
+}
+
+#[test]
+fn schema_four_restore_upgrades_copy_to_schema_five_without_touching_source_journal_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let db_path = root.path().join("irminsul.sqlite3");
+    let mut db = Connection::open(&db_path).unwrap();
+    for schema in [
+        include_str!("../src/schema.sql"),
+        include_str!("../src/dreaming.sql"),
+        include_str!("../src/wiki.sql"),
+        include_str!("../src/sources.sql"),
+    ] {
+        db.execute_batch(schema).unwrap();
+    }
+    store::record(&mut db, "local", serde_json::from_value(record()).unwrap()).unwrap();
+    let before_mode: String = db
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(before_mode.to_ascii_lowercase(), "delete");
+    drop(db);
+
+    // 書き込み CLI は旧スキーマを拒否し、元 DB の journal_mode を WAL へ書き換えない。
+    assert!(cli(root.path(), &["record"], Some(&record())).is_err());
+    assert!(!root.path().join("irminsul.sqlite3-wal").exists());
+    let conn = Connection::open(&db_path).unwrap();
+    let after_mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(after_mode.to_ascii_lowercase(), "delete");
+    drop(conn);
+
+    // backup → restore でコピー先だけスキーマ 5 へ移行し、forget も動作する。
+    let snap = cli(root.path(), &["backup"], None).unwrap();
+    cli(
+        root.path(),
+        &["restore", snap["backup"].as_str().unwrap(), "v5", "local"],
+        None,
+    )
+    .unwrap();
+    let v5 = root.path().join("v5");
+    assert_eq!(cli(root.path(), &["check"], None).unwrap()["schema"], 4);
+    assert_eq!(cli(&v5, &["check", "--full"], None).unwrap()["schema"], 5);
+    assert_eq!(cli(&v5, &["stats"], None).unwrap()["records"], 1);
 }

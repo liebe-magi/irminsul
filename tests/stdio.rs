@@ -82,12 +82,16 @@ fn two_stdio_processes_require_config_and_share_committed_records() {
     write_private(&dir.path().join("stdio.json"), r#"{"name":"local"}"#);
     let mut a = Client::start(dir.path());
     let mut b = Client::start(dir.path());
-    assert_eq!(
-        a.request(2, "tools/list", json!({}))["tools"]
-            .as_array()
-            .unwrap()
-            .len(),
-        4
+    let tools = a.request(2, "tools/list", json!({}))["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(tools.len(), 4);
+    assert!(
+        !tools
+            .iter()
+            .any(|t| t["name"].as_str().unwrap_or("").contains("forget")),
+        "MCP tools must never expose forget"
     );
     let created = a.request(
         3,
@@ -574,6 +578,30 @@ fn stdio_refuses_implicit_migration_of_older_schema() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(version, 1);
+    let mode: String = db
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode.to_ascii_lowercase(), "delete");
+    assert!(!dir.path().join("irminsul.sqlite3-wal").exists());
+}
+
+#[test]
+fn stdio_refuses_non_empty_database_with_version_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("irminsul.sqlite3")).unwrap();
+    db.execute_batch("CREATE TABLE unrelated (id INTEGER PRIMARY KEY);")
+        .unwrap();
+    drop(db);
+    write_private(&dir.path().join("stdio.json"), r#"{"name":"local"}"#);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_irminsul"))
+        .arg("--stdio")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("non-empty"), "{stderr}");
 }
 
 #[test]

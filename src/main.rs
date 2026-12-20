@@ -125,9 +125,15 @@ impl Akasha {
 type SetupError = Box<dyn std::error::Error>;
 
 fn prepare(mut db: Connection) -> Result<Arc<Mutex<Connection>>, SetupError> {
-    store::configure(&db, true)?;
+    // 旧スキーマ DB を拒否する前に WAL 化でヘッダを書き換えない。
+    store::configure_connection(&db)?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version == 0 {
+        let objects: i64 =
+            db.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
+        if objects != 0 {
+            return Err("unexpected non-empty database with schema version 0".into());
+        }
         store::migrate(&mut db)?;
     } else if version < store::SCHEMA {
         return Err(format!(
@@ -137,6 +143,8 @@ fn prepare(mut db: Connection) -> Result<Arc<Mutex<Connection>>, SetupError> {
         .into());
     } else if version > store::SCHEMA {
         return Err(store::Error::Schema.into());
+    } else {
+        store::enable_wal(&db)?;
     }
     Ok(Arc::new(Mutex::new(db)))
 }

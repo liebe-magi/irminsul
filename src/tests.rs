@@ -422,3 +422,113 @@ async fn poisoned_mutex_returns_storage_error_without_panicking() {
         Some(json!({"error":"storage_error"}))
     );
 }
+
+#[test]
+fn future_occurred_at_is_scheduled_and_interval_takes_precedence_over_occurred_at() {
+    let mut db = Connection::open_in_memory().unwrap();
+    store::migrate(&mut db).unwrap();
+
+    // 未来の occurred_at は occurred ではなく scheduled になる。
+    let mut future = record("点検予定");
+    future["valid_from"] = Value::Null;
+    future["fact"]["occurred_at"] = json!("2099-05-03T12:00:00+09:00");
+    let saved_future = save(&mut db, future).unwrap();
+    assert_eq!(saved_future["status"], "scheduled");
+    assert_eq!(saved_future["temporal_kind"], "occurrence");
+
+    // valid_from と occurred_at の両方がある場合は interval が優先される。
+    let mut both = record("購入時から所有");
+    both["fact"]["occurred_at"] = json!(APRIL);
+    let saved_both = save(&mut db, both).unwrap();
+    assert_eq!(saved_both["status"], "current");
+    assert_eq!(saved_both["temporal_kind"], "interval");
+
+    // correct の old にも temporal_kind が返る。
+    let edited = store::correct(
+        &mut db,
+        "a",
+        serde_json::from_value(correction(&saved_both["id"])).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(edited["old"]["temporal_kind"], "interval");
+}
+
+#[test]
+fn restore_keeps_wiki_stale_until_republished_and_unreflected_has_temporal_kind() {
+    use irminsul::wiki;
+    let mut db = Connection::open_in_memory().unwrap();
+    store::migrate(&mut db).unwrap();
+
+    let state_rec = save(&mut db, record("所有中")).unwrap();
+    let page = json!({
+        "topic": "camera-a",
+        "markdown": "# カメラ\n所有中",
+        "sources": [{"id": state_rec["id"], "version": 1}]
+    });
+    wiki::publish(&mut db, "local", serde_json::from_value(page).unwrap()).unwrap();
+
+    // 未反映の単発観測を追加すると wiki.unreflected にも temporal_kind / status が付く。
+    let mut obs = record("北棟で確認");
+    obs["valid_from"] = Value::Null;
+    obs["fact"]["occurred_at"] = json!("2025-05-03T12:00:00+09:00");
+    let obs_saved = save(&mut db, obs).unwrap();
+    let partial = store::lookup(
+        &db,
+        Lookup::Get(serde_json::from_value(json!({"key":"camera-a"})).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(partial["wiki"][0]["state"], "partial");
+    assert_eq!(partial["wiki"][0]["unreflected"][0]["id"], obs_saved["id"]);
+    assert_eq!(
+        partial["wiki"][0]["unreflected"][0]["temporal_kind"],
+        "occurrence"
+    );
+    assert_eq!(partial["wiki"][0]["unreflected"][0]["status"], "occurred");
+
+    // 撤回 → restore で version が 1 → 3 に進むため、Wiki は stale のまま維持される。
+    store::correct(
+        &mut db,
+        "a",
+        serde_json::from_value(json!({
+            "request_id": Uuid::new_v4(), "id": state_rec["id"], "version": 1,
+            "reason": "誤撤回",
+            "revision": {"retract": {"source": {"kind": "statement", "reference": "会話1"}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let restored = store::correct(
+        &mut db,
+        "a",
+        serde_json::from_value(json!({
+            "request_id": Uuid::new_v4(), "id": state_rec["id"], "version": 2,
+            "reason": "誤撤回の復帰",
+            "revision": {"restore": {"source": {"kind": "statement", "reference": "会話2"}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restored["old"]["version"], 3);
+    assert_eq!(restored["old"]["temporal_kind"], "interval");
+    let after = store::lookup(
+        &db,
+        Lookup::Get(serde_json::from_value(json!({"key":"camera-a"})).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(after["wiki"][0]["state"], "stale");
+    assert_eq!(after["wiki"][0]["invalidated"][0]["current_version"], 3);
+    assert_eq!(after["wiki"][0]["invalidated"][0]["withdrawn"], false);
+}
+
+#[tokio::test]
+async fn http_server_enables_wal_on_file_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("irminsul.sqlite3");
+    let a = agent("a");
+    let _router = app(Connection::open(&db_path).unwrap(), vec![a]).unwrap();
+    let check = Connection::open(&db_path).unwrap();
+    let mode: String = check
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode.to_ascii_lowercase(), "wal");
+}
