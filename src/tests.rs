@@ -244,6 +244,54 @@ fn failed_replacement_rolls_back_and_retraction_keeps_history() {
         get(&db, json!({"key":id,"history":true}))[0]["status"],
         "withdrawn"
     );
+
+    // 誤撤回の復帰は同じ ID・履歴系列のまま版を進めて有効化する。
+    let restore = json!({"request_id":Uuid::new_v4(),"id":id,"version":2,"reason":"同個体と再確認",
+        "revision":{"restore":{"source":{"kind":"observation","reference":"実測#2"}}}});
+    let restored = store::correct(
+        &mut db,
+        "b",
+        serde_json::from_value(restore.clone()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restored["old"]["version"], 3);
+    assert_eq!(restored["old"]["status"], "current");
+    assert!(restored["new"].is_null());
+    assert_eq!(
+        store::correct(&mut db, "b", serde_json::from_value(restore).unwrap()).unwrap(),
+        restored
+    );
+    assert_eq!(get(&db, json!({"key":id,"at":MAY}))[0]["version"], 3);
+    let history = get(&db, json!({"key":id,"history":true}));
+    assert_eq!(history.as_array().unwrap().len(), 1);
+    assert_eq!(history[0]["revisions"].as_array().unwrap().len(), 2);
+    assert_eq!(history[0]["revisions"][0]["kind"], "retract");
+    assert_eq!(history[0]["revisions"][1]["kind"], "restore");
+
+    // 現行記録への restore や、correct で後続記録ができた旧記録への restore は拒否する。
+    let invalid_restore = json!({"request_id":Uuid::new_v4(),"id":id,"version":3,"reason":"重複復帰",
+        "revision":{"restore":{"source":{"kind":"observation","reference":"実測#3"}}}});
+    assert!(matches!(
+        store::correct(
+            &mut db,
+            "b",
+            serde_json::from_value(invalid_restore).unwrap()
+        ),
+        Err(store::Error::Conflict)
+    ));
+    let mut replace = correction(&id);
+    replace["version"] = json!(3);
+    store::correct(&mut db, "a", serde_json::from_value(replace).unwrap()).unwrap();
+    let restore_replaced = json!({"request_id":Uuid::new_v4(),"id":id,"version":4,"reason":"置換済み復帰不可",
+        "revision":{"restore":{"source":{"kind":"observation","reference":"実測#4"}}}});
+    assert!(matches!(
+        store::correct(
+            &mut db,
+            "a",
+            serde_json::from_value(restore_replaced).unwrap()
+        ),
+        Err(store::Error::Conflict)
+    ));
 }
 
 #[test]
@@ -254,7 +302,8 @@ fn ambiguous_aliases_and_unknown_start_are_not_guessed() {
     let mut other = record("購入");
     other["topic"] = json!("camera-b");
     other["valid_from"] = Value::Null;
-    save(&mut db, other).unwrap();
+    let saved_other = save(&mut db, other).unwrap();
+    assert_eq!(saved_other["ambiguous_aliases"], json!(["前のカメラ"]));
     let both = get(&db, json!({"key":"前のカメラ"}));
     assert_eq!(both.as_array().unwrap().len(), 2);
     assert_eq!(both[1]["valid_from"], Value::Null);
@@ -345,4 +394,31 @@ fn a_correction_invalidates_all_dependent_pages_and_blocks_a_stale_republish() {
     .unwrap();
     assert_eq!(result["wiki"][0]["invalidated"][0]["current_version"], 2);
     assert!(!result.to_string().contains("白い"));
+}
+
+#[test]
+fn parse_listen_accepts_loopback_and_rejects_non_loopback() {
+    assert!(parse_listen("127.0.0.1:8765").is_ok());
+    assert!(parse_listen("127.0.0.1:0").is_ok());
+    assert!(parse_listen("[::1]:9765").is_ok());
+    assert!(parse_listen("0.0.0.0:8765").is_err());
+    assert!(parse_listen("not-an-addr").is_err());
+}
+
+#[tokio::test]
+async fn poisoned_mutex_returns_storage_error_without_panicking() {
+    let db = prepare(Connection::open_in_memory().unwrap()).unwrap();
+    let poisoned = db.clone();
+    let _ = std::thread::spawn(move || {
+        let _guard = poisoned.lock().unwrap();
+        panic!("intentional poison");
+    })
+    .join();
+    let server = Akasha::new(db, "a".to_owned());
+    let result = server.execute(|_, _| Ok(json!({"ok": true}))).await;
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(
+        result.structured_content,
+        Some(json!({"error":"storage_error"}))
+    );
 }

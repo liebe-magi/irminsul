@@ -85,7 +85,7 @@ irminsul inspect k72 --at 2025-05-03T12:00:00+09:00
 irminsul inspect k72 --at 2025-05-03T12:00:01+09:00
 ```
 
-`time_match` が `occurrence` ならその瞬間の出来事、`interval` なら有効期間内の状態です。過去に北棟で確認したことから現在の所在は判断できません。
+`time_match` や `temporal_kind` が `occurrence`（`status` が `occurred`）ならその瞬間の出来事、`interval` なら有効期間内の状態です。過去に北棟で確認したことから現在の所在は判断できません。
 
 ### Wiki を登録して検索する
 
@@ -107,12 +107,12 @@ irminsul search 旅行機材
 
 ### バックアップと旧版からの移行
 
-**新版の MCP で起動すると DB は自動的にスキーマ 4 へ更新され、旧版では開けなくなります。** 旧環境を残して試すには、先に新版 CLI でバックアップを取り、新しい場所へ復元します。次の例は上の作業ディレクトリで `jq` を使います。
+**旧スキーマの DB は MCP 起動時・CLI 実行時ともに自動更新しません。** 旧環境を残して現行スキーマへ移行するには、新版 CLI でバックアップを取り、新しい場所へ復元します。`backup --output <path>` でデータディレクトリ外の保存先も指定できます。次の例は上の作業ディレクトリで `jq` を使います。
 
 ```fish
 set snapshot (irminsul backup | jq -r .backup)
 irminsul restore "$snapshot" "$work/restored" (hostname)
-irminsul --dir "$work/restored" check
+irminsul --dir "$work/restored" check --full
 ```
 
 バックアップは登録版の Wiki、資料の参照先・版・確認状況を含む SQLite DB が対象です。原本の各版、作業用 Markdown、整理報告、保留ファイル、接続設定は別途保管してください。復元先には新しい stdio 設定と最新の作業指示・Skill が作られます。原本を復元したら `source-index --verify` で照合できます。
@@ -169,7 +169,8 @@ set data_dir (mktemp -d)
 set token_a (openssl rand -hex 32)
 set token_b (openssl rand -hex 32)
 printf '[{"name":"agent-a","token":"%s"},{"name":"agent-b","token":"%s"}]\n' "$token_a" "$token_b" > "$data_dir/agents.json"
-direnv exec . cargo run --locked -- "$data_dir"
+chmod 600 "$data_dir/agents.json"
+direnv exec . cargo run --locked -- --http --listen 127.0.0.1:8765 "$data_dir"
 ```
 
 各 MCP クライアントで Streamable HTTP の接続先を `http://127.0.0.1:8765/mcp` にし、`Authorization: Bearer <token>` にそれぞれの値を設定します。トークンは会話に貼らず、クライアントの秘密情報設定で渡してください。DB は同じディレクトリの `irminsul.sqlite3` に作成されます。

@@ -19,6 +19,8 @@ pub enum Error {
     Reused,
     #[error("duplicate_claim")]
     Duplicate,
+    #[error("forgotten_claim")]
+    Forgotten,
     #[error("storage_error")]
     Storage(#[from] rusqlite::Error),
     #[error("invalid_data")]
@@ -28,10 +30,20 @@ pub enum Error {
 }
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
-pub const SCHEMA: i64 = 4;
+pub const SCHEMA: i64 = 5;
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub fn configure(db: &Connection, writable: bool) -> Result<()> {
+    db.busy_timeout(BUSY_TIMEOUT)?;
+    db.execute_batch("PRAGMA foreign_keys = ON;")?;
+    if writable {
+        db.execute_batch("PRAGMA journal_mode = WAL;")?;
+    }
+    Ok(())
+}
 
 pub fn migrate(db: &mut Connection) -> Result<()> {
-    db.execute_batch("PRAGMA foreign_keys = ON;")?;
+    configure(db, true)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version = tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?;
     if !(0..=SCHEMA).contains(&version) {
@@ -48,6 +60,9 @@ pub fn migrate(db: &mut Connection) -> Result<()> {
     }
     if version < 4 {
         tx.execute_batch(include_str!("sources.sql"))?;
+    }
+    if version < 5 {
+        tx.execute_batch(include_str!("forget.sql"))?;
     }
     tx.commit()?;
     Ok(())
@@ -146,21 +161,84 @@ impl Entry<'_> {
                 self.chain.unwrap_or(&id)
             ],
         )?;
-        let state = status(false, self.end.as_deref(), self.start.as_deref(), now);
-        Ok(json!({"id": id, "version": 1, "status": state}))
+        let kind = temporal_kind(self.start.as_deref(), self.fact.occurred_at.is_some());
+        let state = status(
+            false,
+            self.end.as_deref(),
+            self.start.as_deref(),
+            self.fact.occurred_at.is_some(),
+            now,
+        );
+        Ok(json!({"id": id, "version": 1, "status": state, "temporal_kind": kind}))
     }
 }
 
-fn status(withdrawn: bool, end: Option<&str>, start: Option<&str>, now: &str) -> &'static str {
+fn temporal_kind(start: Option<&str>, has_occurred_at: bool) -> &'static str {
+    if start.is_some() {
+        "interval"
+    } else if has_occurred_at {
+        "occurrence"
+    } else {
+        "unspecified"
+    }
+}
+
+fn status(
+    withdrawn: bool,
+    end: Option<&str>,
+    start: Option<&str>,
+    has_occurred_at: bool,
+    now: &str,
+) -> &'static str {
     if withdrawn {
         "withdrawn"
     } else if end.is_some_and(|t| t <= now) {
         "ended"
     } else if start.is_some_and(|t| t > now) {
         "scheduled"
+    } else if start.is_none() && has_occurred_at {
+        "occurred"
     } else {
         "current"
     }
+}
+
+fn claim_hash(topic: &str, searchable: &str) -> String {
+    let digest = Sha256::new()
+        .chain_update(b"claim\0")
+        .chain_update(topic.as_bytes())
+        .chain_update(b"\0")
+        .chain_update(searchable.as_bytes())
+        .finalize();
+    format!("{digest:x}")
+}
+
+fn document_claim_hash(
+    doc_id: &str,
+    topic: &str,
+    searchable: &str,
+    reference: &str,
+    valid_from: Option<&str>,
+    occurred_at: Option<&str>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"doc\0");
+    hasher.update(doc_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(topic.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(searchable.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(reference.as_bytes());
+    hasher.update(b"\0");
+    if let Some(start) = valid_from {
+        hasher.update(b"start:");
+        hasher.update(start.as_bytes());
+    } else if let Some(at) = occurred_at {
+        hasher.update(b"at:");
+        hasher.update(at.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 pub fn record(db: &mut Connection, actor: &str, req: Record) -> Result<Value> {
@@ -168,6 +246,28 @@ pub fn record(db: &mut Connection, actor: &str, req: Record) -> Result<Value> {
         let topic = normalize(&req.topic);
         check(&topic)?;
         validate_source(tx, &req.fact.source)?;
+        let searchable = normalize(&req.fact.text);
+        let valid_from = req.valid_from.map(timestamp);
+        let occurred_at = req.fact.occurred_at.map(fact_time);
+        let base_hash = claim_hash(&topic, &searchable);
+        let doc_hash = req.fact.source.document.as_ref().map(|doc| {
+            document_claim_hash(
+                &doc.id.to_string(),
+                &topic,
+                &searchable,
+                &req.fact.source.reference,
+                valid_from.as_deref(),
+                occurred_at.as_deref(),
+            )
+        });
+        let schema_version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if schema_version >= 5
+            && tx
+                .prepare("SELECT 1 FROM forgotten_claims WHERE claim_hash=?1 OR claim_hash=?2")?
+                .exists(params![base_hash, doc_hash.as_deref().unwrap_or("")])?
+        {
+            return Err(Error::Forgotten);
+        }
         // 別の実行で同じ主張を再抽出しても、撤回済みの記憶まで復活させない。
         if let Some(doc) = &req.fact.source.document
             && tx
@@ -179,11 +279,11 @@ pub fn record(db: &mut Connection, actor: &str, req: Record) -> Result<Value> {
                 )?
                 .exists(params![
                     topic,
-                    normalize(&req.fact.text),
+                    searchable,
                     doc.id.to_string(),
                     req.fact.source.reference,
-                    req.valid_from.map(timestamp),
-                    req.fact.occurred_at.map(fact_time)
+                    valid_from,
+                    occurred_at
                 ])?
         {
             return Err(Error::Duplicate);
@@ -191,6 +291,7 @@ pub fn record(db: &mut Connection, actor: &str, req: Record) -> Result<Value> {
         if Uuid::parse_str(&topic).is_ok() {
             return Err(Error::Invalid);
         }
+        let mut ambiguous = Vec::new();
         for alias in &req.aliases {
             let alias = normalize(alias);
             check(&alias)?;
@@ -201,8 +302,15 @@ pub fn record(db: &mut Connection, actor: &str, req: Record) -> Result<Value> {
                 "INSERT OR IGNORE INTO aliases VALUES (?1,?2)",
                 params![alias, topic],
             )?;
+            if tx
+                .prepare("SELECT 1 FROM aliases WHERE alias=?1 AND topic<>?2")?
+                .exists(params![alias, topic])?
+                && !ambiguous.contains(&alias)
+            {
+                ambiguous.push(alias);
+            }
         }
-        Entry {
+        let mut response = Entry {
             topic: &topic,
             fact: &req.fact,
             start: req.valid_from.map(timestamp),
@@ -210,17 +318,326 @@ pub fn record(db: &mut Connection, actor: &str, req: Record) -> Result<Value> {
             previous: None,
             chain: None,
         }
-        .insert(tx, actor, &timestamp(Utc::now()))
+        .insert(tx, actor, &timestamp(Utc::now()))?;
+        if !ambiguous.is_empty() {
+            response["ambiguous_aliases"] = json!(ambiguous);
+        }
+        Ok(response)
     })
+}
+
+pub fn rename_topic(db: &mut Connection, old: &str, new: &str) -> Result<Value> {
+    let old = normalize(old);
+    let new = normalize(new);
+    check(&old)?;
+    check(&new)?;
+    if old == new || Uuid::parse_str(&new).is_ok() {
+        return Err(Error::Invalid);
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !tx
+        .prepare("SELECT 1 FROM memories WHERE topic=?1")?
+        .exists([&old])?
+    {
+        return Err(Error::Missing);
+    }
+    if tx
+        .prepare("SELECT 1 FROM memories WHERE topic=?1")?
+        .exists([&new])?
+        || tx
+            .prepare("SELECT 1 FROM wiki_pages WHERE topic=?1")?
+            .exists([&new])?
+    {
+        return Err(Error::Conflict);
+    }
+    let records = tx.execute(
+        "UPDATE memories SET topic=?2 WHERE topic=?1",
+        params![old, new],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO aliases(alias, topic)
+         SELECT alias, ?2 FROM aliases WHERE topic=?1 AND alias<>?2",
+        params![old, new],
+    )?;
+    tx.execute("DELETE FROM aliases WHERE topic=?1", [&old])?;
+    // 旧スラッグを別名に残し、外部の索引（P.A.I.M.O.N 等）からの既存参照を保つ。
+    tx.execute(
+        "INSERT OR IGNORE INTO aliases(alias, topic) VALUES (?1, ?2)",
+        params![old, new],
+    )?;
+    let wiki: Option<(String, String, String, String, String)> = tx
+        .query_row(
+            "SELECT markdown, questions, searchable, published_at, published_by
+             FROM wiki_pages WHERE topic=?1",
+            [&old],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let wiki_moved =
+        if let Some((markdown, questions, searchable, published_at, published_by)) = wiki {
+            let sources = {
+                let mut stmt =
+                    tx.prepare("SELECT memory_id, version FROM wiki_sources WHERE topic=?1")?;
+                stmt.query_map([&old], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            tx.execute(
+            "INSERT INTO wiki_pages(topic,markdown,questions,searchable,published_at,published_by)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            params![new, markdown, questions, searchable, published_at, published_by],
+        )?;
+            for (memory_id, version) in sources {
+                tx.execute(
+                    "INSERT INTO wiki_sources(topic,memory_id,version) VALUES (?1,?2,?3)",
+                    params![new, memory_id, version],
+                )?;
+            }
+            tx.execute("DELETE FROM wiki_pages WHERE topic=?1", [&old])?;
+            true
+        } else {
+            false
+        };
+    tx.commit()?;
+    Ok(json!({
+        "old_topic": old,
+        "new_topic": new,
+        "records": records,
+        "wiki_moved": wiki_moved,
+        "alias_kept": old
+    }))
+}
+
+pub fn remove_alias(db: &mut Connection, alias: &str, topic: &str) -> Result<Value> {
+    let alias = normalize(alias);
+    let topic = normalize(topic);
+    check(&alias)?;
+    check(&topic)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let removed = tx.execute(
+        "DELETE FROM aliases WHERE alias=?1 AND topic=?2",
+        params![alias, topic],
+    )?;
+    tx.commit()?;
+    Ok(json!({"alias": alias, "topic": topic, "removed": removed}))
+}
+
+pub fn forget(
+    db: &mut Connection,
+    actor: &str,
+    id: Uuid,
+    chain: bool,
+    reason: &str,
+) -> Result<Value> {
+    check(reason)?;
+    let now = timestamp(Utc::now());
+    let id_str = id.to_string();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let target_chain: String = tx
+        .query_row(
+            "SELECT chain_id FROM memories WHERE id=?1",
+            [&id_str],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(Error::Missing)?;
+
+    #[allow(clippy::type_complexity)]
+    let targets: Vec<(
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+    )> = if chain {
+        let mut stmt = tx.prepare(
+            "SELECT id, topic, searchable, fact, valid_from, previous_id, chain_id
+             FROM memories WHERE chain_id=?1 ORDER BY recorded_at, rowid",
+        )?;
+        stmt.query_map([&target_chain], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        vec![tx.query_row(
+            "SELECT id, topic, searchable, fact, valid_from, previous_id, chain_id
+             FROM memories WHERE id=?1",
+            [&id_str],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )?]
+    };
+
+    let target_ids: Vec<String> = targets.iter().map(|t| t.0.clone()).collect();
+    let target_topics: std::collections::HashSet<String> =
+        targets.iter().map(|t| t.1.clone()).collect();
+
+    // 1. 削除対象を引用する登録版 Wiki を取り下げ、本文・FTS5 索引に痕跡を残さない。
+    let mut unpublished_wiki = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT topic FROM wiki_sources
+             WHERE memory_id IN (SELECT value FROM json_each(?1)) ORDER BY topic",
+        )?;
+        for topic in stmt.query_map([serde_json::to_string(&target_ids)?], |r| {
+            r.get::<_, String>(0)
+        })? {
+            unpublished_wiki.push(topic?);
+        }
+    }
+    for topic in &unpublished_wiki {
+        tx.execute("DELETE FROM wiki_pages WHERE topic=?1", [topic])?;
+    }
+
+    // 2. 本文を保持しない削除控え（Tombstone）と復活防止ハッシュを保存する。
+    for (mem_id, topic, searchable, fact_json, valid_from, _, chain_id) in &targets {
+        tx.execute(
+            "INSERT OR REPLACE INTO forgotten_records(memory_id, chain_id, forgotten_at, forgotten_by, reason)
+             VALUES (?1,?2,?3,?4,?5)",
+            params![mem_id, chain_id, now, actor, reason],
+        )?;
+        let base_hash = claim_hash(topic, searchable);
+        tx.execute(
+            "INSERT OR IGNORE INTO forgotten_claims(claim_hash, forgotten_at) VALUES (?1,?2)",
+            params![base_hash, now],
+        )?;
+        let fact: Value = serde_json::from_str(fact_json)?;
+        if let Some(doc_id) = fact["source"]["document"]["id"].as_str() {
+            let reference = fact["source"]["reference"].as_str().unwrap_or("");
+            let occurred = fact["occurred_at"].as_str();
+            let doc_hash = document_claim_hash(
+                doc_id,
+                topic,
+                searchable,
+                reference,
+                valid_from.as_deref(),
+                occurred,
+            );
+            tx.execute(
+                "INSERT OR IGNORE INTO forgotten_claims(claim_hash, forgotten_at) VALUES (?1,?2)",
+                params![doc_hash, now],
+            )?;
+        }
+    }
+
+    // 3. dream_runs の外部キー参照を壊さずに dream_changes から対象行を除去する。
+    let target_ids_json = serde_json::to_string(&target_ids)?;
+    let affected_runs: Vec<(i64, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT through_seq, actor, completed_at FROM dream_runs
+             WHERE through_seq IN (
+                 SELECT seq FROM dream_changes
+                 WHERE memory_id IN (SELECT value FROM json_each(?1))
+             ) ORDER BY through_seq",
+        )?;
+        stmt.query_map([&target_ids_json], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (seq, run_actor, completed_at) in affected_runs {
+        tx.execute("DELETE FROM dream_runs WHERE through_seq=?1", [seq])?;
+        let fallback: Option<i64> = tx.query_row(
+            "SELECT max(seq) FROM dream_changes
+                 WHERE seq < ?1 AND memory_id NOT IN (SELECT value FROM json_each(?2))",
+            params![seq, target_ids_json],
+            |r| r.get(0),
+        )?;
+        if let Some(fallback_seq) = fallback {
+            tx.execute(
+                "INSERT OR IGNORE INTO dream_runs(through_seq, actor, completed_at)
+                 VALUES (?1,?2,?3)",
+                params![fallback_seq, run_actor, completed_at],
+            )?;
+        }
+    }
+    tx.execute(
+        "DELETE FROM dream_changes WHERE memory_id IN (SELECT value FROM json_each(?1))",
+        [&target_ids_json],
+    )?;
+
+    // 4. 自己参照 previous_id を安全に外してから memories（およびトリガー経由で fulltext）を削除する。
+    for (mem_id, _, _, _, _, parent_id, _) in &targets {
+        let next_parent = parent_id
+            .as_deref()
+            .filter(|p| !target_ids.iter().any(|t| t == p));
+        tx.execute(
+            "UPDATE memories SET previous_id=?1 WHERE previous_id=?2",
+            params![next_parent, mem_id],
+        )?;
+    }
+    tx.execute(
+        "UPDATE memories SET previous_id=NULL WHERE id IN (SELECT value FROM json_each(?1))",
+        [&target_ids_json],
+    )?;
+    tx.execute(
+        "DELETE FROM memories WHERE id IN (SELECT value FROM json_each(?1))",
+        [&target_ids_json],
+    )?;
+
+    // 5. 対象記録に関わる receipts と、残存記録が 0 件になったトピックの別名を掃除する。
+    let removed_receipts = tx.execute(
+        "DELETE FROM receipts
+         WHERE json_extract(response,'$.id') IN (SELECT value FROM json_each(?1))
+            OR json_extract(response,'$.old.id') IN (SELECT value FROM json_each(?1))
+            OR json_extract(response,'$.new.id') IN (SELECT value FROM json_each(?1))",
+        [&target_ids_json],
+    )?;
+    let mut removed_aliases = 0;
+    for topic in &target_topics {
+        removed_aliases += tx.execute(
+            "DELETE FROM aliases WHERE topic=?1
+             AND NOT EXISTS (SELECT 1 FROM memories WHERE topic=?1)",
+            [topic],
+        )?;
+    }
+
+    tx.commit()?;
+    // 自由領域・WAL に残る削除済みバイト列も物理的に消去する。
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+
+    Ok(json!({
+        "forgotten_ids": target_ids,
+        "unpublished_wiki_topics": unpublished_wiki,
+        "removed_receipts": removed_receipts,
+        "removed_aliases": removed_aliases,
+        "not_deleted": [
+            "sources/ 配下の原本ファイル",
+            "作成済みのバックアップファイル（backups/ および外部保存先）",
+            "wiki/・dreaming/ 配下のローカル作業ファイル",
+            "P.A.I.M.O.N プロファイル内の索引・作業メモ・生成物、クライアントの標準メモリ・会話履歴"
+        ]
+    }))
 }
 
 pub fn correct(db: &mut Connection, actor: &str, req: Correct) -> Result<Value> {
     write(db, actor, req.request_id, &req, |tx| {
         check(&req.reason)?;
         let id = req.id.to_string();
-        let (topic, version, start, end, chain, withdrawn) = tx
+        let (topic, version, start, end, chain, withdrawn, has_occurred_at) = tx
             .query_row(
-                "SELECT topic, version, valid_from, valid_until, chain_id, withdrawn
+                "SELECT topic, version, valid_from, valid_until, chain_id, withdrawn,
+                        json_extract(fact, '$.occurred_at') IS NOT NULL
              FROM memories WHERE id=?1",
                 [&id],
                 |r| {
@@ -231,12 +648,21 @@ pub fn correct(db: &mut Connection, actor: &str, req: Correct) -> Result<Value> 
                         r.get::<_, Option<String>>(3)?,
                         r.get::<_, String>(4)?,
                         r.get::<_, bool>(5)?,
+                        r.get::<_, bool>(6)?,
                     ))
                 },
             )
             .optional()?
             .ok_or(Error::Missing)?;
-        if version != req.version || withdrawn {
+        let restoring = matches!(req.revision, Revision::Restore { .. });
+        if version != req.version || withdrawn != restoring {
+            return Err(Error::Conflict);
+        }
+        if restoring
+            && tx
+                .prepare("SELECT 1 FROM memories WHERE previous_id=?1")?
+                .exists([&id])?
+        {
             return Err(Error::Conflict);
         }
         let now = timestamp(Utc::now());
@@ -256,10 +682,14 @@ pub fn correct(db: &mut Connection, actor: &str, req: Correct) -> Result<Value> 
                 ("change", &replacement.source, Some(replacement))
             }
             Revision::Retract { source } => ("retract", source, None),
+            Revision::Restore { source } => ("restore", source, None),
         };
         validate_source(tx, source)?;
         let revision = json!({"kind":kind,"reason":req.reason,"source":source,"by":actor,"at":now});
-        let withdrawn = !matches!(req.revision, Revision::Change { .. });
+        let withdrawn = matches!(
+            req.revision,
+            Revision::Correct { .. } | Revision::Retract { .. }
+        );
         tx.execute(
             "UPDATE memories SET version=version+1, withdrawn=?1, valid_until=?2,
                     revisions=json_insert(revisions, '$[#]', json(?3)) WHERE id=?4",
@@ -278,7 +708,13 @@ pub fn correct(db: &mut Connection, actor: &str, req: Correct) -> Result<Value> 
                 .insert(tx, actor, &now)
             })
             .transpose()?;
-        let state = status(withdrawn, old_end.as_deref(), start.as_deref(), &now);
+        let state = status(
+            withdrawn,
+            old_end.as_deref(),
+            start.as_deref(),
+            has_occurred_at,
+            &now,
+        );
         Ok(json!({"old": {"id": id, "version": version+1, "status": state}, "new": new}))
     })
 }
@@ -387,14 +823,23 @@ pub(crate) fn read_records(
     while let Some(r) = rows.next()? {
         let start = r.get::<_, Option<String>>(3)?;
         let end = r.get::<_, Option<String>>(4)?;
-        let status = status(r.get(8)?, end.as_deref(), start.as_deref(), when);
+        let fact: Value = serde_json::from_str(&r.get::<_, String>(2)?)?;
+        let has_occurred_at = !fact["occurred_at"].is_null();
+        let kind = temporal_kind(start.as_deref(), has_occurred_at);
+        let status = status(
+            r.get(8)?,
+            end.as_deref(),
+            start.as_deref(),
+            has_occurred_at,
+            when,
+        );
         let id: String = r.get(0)?;
         let mut record = json!({
             "id":id, "topic":r.get::<_,String>(1)?,
-            "fact":serde_json::from_str::<Value>(&r.get::<_,String>(2)?)?,
+            "fact":fact,
             "valid_from":start,"valid_until":end,
             "recorded_at":r.get::<_,String>(5)?, "recorded_by":r.get::<_,String>(6)?,
-            "version":r.get::<_,i64>(7)?, "status":status,
+            "version":r.get::<_,i64>(7)?, "status":status, "temporal_kind":kind,
             "previous_id":r.get::<_,Option<String>>(9)?
         });
         if record["fact"]["source"]["document"].is_object() {

@@ -174,7 +174,10 @@ fn backup_includes_uncheckpointed_v1_writes_and_upgrades_only_the_copy() {
     cli(root.path(), &["restore", file, "copy", "local"], None).unwrap();
     assert_eq!(cli(root.path(), &["check"], None).unwrap()["schema"], 1);
     let dir = root.path().join("copy");
-    assert_eq!(cli(&dir, &["check"], None).unwrap()["schema"], 4);
+    assert_eq!(
+        cli(&dir, &["check"], None).unwrap()["schema"],
+        store::SCHEMA
+    );
     let changes = cli(&dir, &["changes", "--since-last-dream"], None).unwrap();
     assert_eq!(changes["changes"][0]["id"], saved["id"]);
     assert_eq!(
@@ -513,7 +516,10 @@ fn schema_three_restore_preserves_wiki_and_receipts() {
     )
     .unwrap();
     let copy = root.path().join("copy");
-    assert_eq!(cli(&copy, &["check"], None).unwrap()["schema"], 4);
+    assert_eq!(
+        cli(&copy, &["check"], None).unwrap()["schema"],
+        store::SCHEMA
+    );
     assert_eq!(cli(&copy, &["record"], Some(&payload)).unwrap(), saved);
     assert_eq!(
         cli(&copy, &["search", "旅"], None).unwrap()["wiki"][0]["markdown"],
@@ -552,7 +558,20 @@ fn point_observations_match_only_their_instant_while_states_span_time() {
     let mut unknown = record();
     unknown["valid_from"] = Value::Null;
     unknown["fact"]["confirmed_at"] = event["fact"]["occurred_at"].clone();
-    cli(&dir, &["record"], Some(&unknown)).unwrap();
+    let unknown = cli(&dir, &["record"], Some(&unknown)).unwrap();
+    assert_eq!(unknown["status"], "current");
+    assert_eq!(unknown["temporal_kind"], "unspecified");
+    assert_eq!(first["status"], "occurred");
+    assert_eq!(first["temporal_kind"], "occurrence");
+    assert_eq!(owner["status"], "current");
+    assert_eq!(owner["temporal_kind"], "interval");
+    let usual = cmd(&["inspect", "前のカメラ"])["records"].take();
+    assert_eq!(usual[0]["status"], "occurred");
+    assert_eq!(usual[0]["temporal_kind"], "occurrence");
+    assert_eq!(usual[2]["status"], "current");
+    assert_eq!(usual[2]["temporal_kind"], "interval");
+    assert_eq!(usual[3]["status"], "current");
+    assert_eq!(usual[3]["temporal_kind"], "unspecified");
     let at = |time: &str| cmd(&["inspect", "前のカメラ", "--at", time])["records"].take();
     let hits = at("2025-05-03T03:00:00.123456789Z");
     assert_eq!(hits.as_array().unwrap().len(), 2);
@@ -647,4 +666,339 @@ fn pending_editions_follow_wiki_citations_across_topics_until_review() {
         reviewed["records"][0]["fact"]["source"]["document"]["version"],
         1
     );
+}
+
+#[test]
+fn backup_supports_external_file_and_directory_targets_without_clobbering() {
+    let root = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "local"], None).unwrap();
+    let dir = root.path().join("tree");
+    cli(&dir, &["record"], Some(&record())).unwrap();
+
+    let file_target = external.path().join("snapshot.sqlite3");
+    let res_file = cli(
+        &dir,
+        &["backup", "--output", file_target.to_str().unwrap()],
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        std::path::Path::new(res_file["backup"].as_str().unwrap()),
+        file_target.canonicalize().unwrap()
+    );
+    assert!(
+        cli(
+            &dir,
+            &["backup", "--output", file_target.to_str().unwrap()],
+            None
+        )
+        .is_err()
+    );
+
+    let res_dir = cli(
+        &dir,
+        &["backup", "--output", external.path().to_str().unwrap()],
+        None,
+    )
+    .unwrap();
+    let dir_backup = res_dir["backup"].as_str().unwrap();
+    assert!(std::path::Path::new(dir_backup).starts_with(external.path().canonicalize().unwrap()));
+
+    let restored = cli(
+        root.path(),
+        &["restore", dir_backup, "restored", "local"],
+        None,
+    )
+    .unwrap();
+    assert!(restored["notes"].as_array().is_some_and(|n| !n.is_empty()));
+    assert_eq!(
+        cli(&root.path().join("restored"), &["stats"], None).unwrap()["records"],
+        1
+    );
+}
+
+#[test]
+fn topic_rename_keeps_old_slug_as_alias_and_migrates_wiki_and_aliases() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "local"], None).unwrap();
+    let dir = root.path().join("tree");
+    let cmd = |args: &[&str]| cli(&dir, args, None).unwrap();
+
+    let saved = cli(&dir, &["record"], Some(&record())).unwrap();
+    let page = json!({
+        "topic": "camera-a",
+        "markdown": "# 旅行カメラ\n旧スラッグから移行",
+        "sources": [{"id": saved["id"], "version": 1}]
+    });
+    cli(&dir, &["wiki-publish"], Some(&page)).unwrap();
+
+    let renamed = cmd(&["topic-rename", "camera-a", "camera-main"]);
+    assert_eq!(renamed["old_topic"], "camera-a");
+    assert_eq!(renamed["new_topic"], "camera-main");
+    assert_eq!(renamed["records"], 1);
+    assert_eq!(renamed["wiki_moved"], true);
+    assert_eq!(renamed["alias_kept"], "camera-a");
+
+    // 新スラッグ・旧スラッグ（別名）・元の別名のいずれからも記録と Wiki が取れる。
+    for key in ["camera-main", "camera-a", "前のカメラ"] {
+        let got = cmd(&["inspect", key]);
+        assert_eq!(got["records"][0]["topic"], "camera-main");
+        assert_eq!(got["wiki"][0]["topic"], "camera-main");
+        assert_eq!(got["wiki"][0]["state"], "current");
+    }
+    assert_eq!(
+        cmd(&["search", "旅行カメラ"])["wiki"][0]["topic"],
+        "camera-main"
+    );
+
+    // 誤登録した別名だけを削除でき、DB 整合性と FTS 整合性（backup）も保たれる。
+    let removed = cmd(&["alias-remove", "前のカメラ", "camera-main"]);
+    assert_eq!(removed["removed"], 1);
+    assert_eq!(cmd(&["inspect", "前のカメラ"])["records"], json!([]));
+    assert_eq!(
+        cmd(&["inspect", "camera-a"])["records"][0]["topic"],
+        "camera-main"
+    );
+    assert_eq!(cmd(&["check"])["integrity"], "ok");
+    let full = cmd(&["check", "--full"]);
+    assert_eq!(full["integrity"], "ok");
+    assert_eq!(full["fts_verified"], true);
+    cmd(&["backup"]);
+}
+
+#[test]
+fn dreaming_lock_blocks_concurrent_runs_and_stats_counts_wiki_states() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "local"], None).unwrap();
+    let dir = root.path().join("tree");
+    let cmd = |args: &[&str]| cli(&dir, args, None).unwrap();
+
+    let lock = cmd(&["dream-lock"]);
+    let token = lock["token"].as_str().unwrap();
+    assert!(
+        cli(&dir, &["dream-lock"], None)
+            .unwrap_err()
+            .contains("dreaming_locked")
+    );
+    assert_eq!(
+        cli(&dir, &["dream-unlock", "wrong-token"], None).unwrap_err(),
+        "version_conflict"
+    );
+    assert_eq!(cmd(&["dream-unlock", token])["unlocked"], true);
+    assert_eq!(cmd(&["dream-unlock", token])["unlocked"], false);
+
+    // 強制解放も機能する。
+    cmd(&["dream-lock"]);
+    assert_eq!(cmd(&["dream-unlock", "--force"])["unlocked"], true);
+
+    // stats の wiki 集計と wiki-publish の楽観ロックを確認する。
+    let saved = cli(&dir, &["record"], Some(&record())).unwrap();
+    assert_eq!(cmd(&["stats"])["wiki"]["missing"], 1);
+    let page = json!({
+        "topic": "camera-a",
+        "markdown": "# カメラ\n初回",
+        "sources": [{"id": saved["id"], "version": 1}],
+        "expected_published_at": ""
+    });
+    let published = cli(&dir, &["wiki-publish"], Some(&page)).unwrap();
+    assert_eq!(cmd(&["stats"])["wiki"]["current"], 1);
+    assert_eq!(cmd(&["stats"])["wiki"]["missing"], 0);
+
+    // 同じ expected_published_at: "" の再投入は競合で拒否される。
+    assert_eq!(
+        cli(&dir, &["wiki-publish"], Some(&page)).unwrap_err(),
+        "version_conflict"
+    );
+    let mut updated = page;
+    updated["markdown"] = json!("# カメラ\n更新");
+    updated["expected_published_at"] = published["published_at"].clone();
+    cli(&dir, &["wiki-publish"], Some(&updated)).unwrap();
+
+    // 記録を撤回すると stats の wiki.stale が増える。
+    let retract = json!({
+        "request_id": Uuid::new_v4(),
+        "id": saved["id"],
+        "version": 1,
+        "reason": "誤記",
+        "revision": {"retract": {"source": {"kind": "statement", "reference": "本人"}}}
+    });
+    cli(&dir, &["correct"], Some(&retract)).unwrap();
+    assert_eq!(cmd(&["stats"])["wiki"]["stale"], 1);
+}
+
+#[test]
+fn version_and_skill_check_detect_local_skill_drift() {
+    let root = tempfile::tempdir().unwrap();
+    let info = cli(root.path(), &["version"], None).unwrap();
+    assert_eq!(info["name"], "irminsul");
+    assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(info["schema"], store::SCHEMA);
+
+    let shown = cli(root.path(), &["skill", "show"], None).unwrap();
+    assert_eq!(shown["name"], "irminsul");
+    assert_eq!(shown["sha256"], info["skills"]["irminsul"]);
+
+    let copy = root.path().join("SKILL.md");
+    std::fs::write(&copy, shown["markdown"].as_str().unwrap()).unwrap();
+    let checked = cli(
+        root.path(),
+        &["skill", "check", copy.to_str().unwrap()],
+        None,
+    )
+    .unwrap();
+    assert_eq!(checked["matched"], true);
+
+    std::fs::write(&copy, "古い Skill").unwrap();
+    assert!(
+        cli(
+            root.path(),
+            &["skill", "check", copy.to_str().unwrap()],
+            None
+        )
+        .unwrap_err()
+        .contains("skill_mismatch")
+    );
+
+    // init が配置した Dreaming 用 Skill も検査できる。
+    cli(root.path(), &["init", "tree", "local"], None).unwrap();
+    let dreaming_skill = root
+        .path()
+        .join("tree/.agents/skills/irminsul-dreaming/SKILL.md");
+    assert_eq!(
+        cli(
+            root.path(),
+            &[
+                "skill",
+                "check",
+                dreaming_skill.to_str().unwrap(),
+                "dreaming"
+            ],
+            None
+        )
+        .unwrap()["matched"],
+        true
+    );
+}
+
+#[test]
+fn forget_physically_deletes_memory_blocks_reimport_and_keeps_dream_paging_working() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "local"], None).unwrap();
+    let dir = root.path().join("tree");
+    let cmd = |args: &[&str]| cli(&dir, args, None).unwrap();
+
+    // 資料付きの記録と訂正チェーン、および引用 Wiki を用意する。
+    let secret_word = "秘密の合言葉XYZ987";
+    let path = dir.join("sources/memo.md");
+    std::fs::write(&path, format!("# 秘密\n{secret_word}")).unwrap();
+    let doc = cmd(&["source-register", "memo.md"]);
+    let mut first_req = record();
+    first_req["topic"] = json!("secret-topic");
+    first_req["aliases"] = json!(["秘密の別名"]);
+    first_req["fact"]["text"] = json!(secret_word);
+    first_req["fact"]["source"]["document"] = json!({"id": doc["id"], "version": 1});
+    let first = cli(&dir, &["record"], Some(&first_req)).unwrap();
+
+    let mut edit = json!({
+        "request_id": Uuid::new_v4(),
+        "id": first["id"],
+        "version": 1,
+        "reason": "補足",
+        "revision": {"correct": {"replacement": {
+            "text": "秘密の合言葉XYZ987・改",
+            "source": {"kind": "document", "reference": "台帳 #1", "document": {"id": doc["id"], "version": 1}}
+        }}}
+    });
+    let edited = cli(&dir, &["correct"], Some(&edit)).unwrap();
+    let second_id = edited["new"]["id"].as_str().unwrap().to_owned();
+
+    let page = json!({
+        "topic": "secret-topic",
+        "markdown": format!("# 秘密まとめ\n{secret_word}"),
+        "sources": [{"id": second_id, "version": 1}]
+    });
+    cli(&dir, &["wiki-publish"], Some(&page)).unwrap();
+    // 一度 dream_runs に記録しておく（forget 時の FK 整合も検証する）。
+    let changes = cmd(&["changes", "--since-last-dream"]);
+    cmd(&[
+        "finish-dream",
+        &changes["after"].to_string(),
+        &changes["through"].to_string(),
+    ]);
+
+    // 系列全体を物理削除する。
+    let forgotten = cmd(&[
+        "forget",
+        &second_id,
+        "--chain",
+        "--reason",
+        "本人の明示的な忘却依頼",
+    ]);
+    assert_eq!(forgotten["forgotten_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        forgotten["unpublished_wiki_topics"],
+        json!(["secret-topic"])
+    );
+    assert!(forgotten["not_deleted"].as_array().unwrap().len() >= 3);
+
+    // 通常・履歴・FTS・Wiki のいずれにも残らず、DB ファイル生バイトにも本文が残らない。
+    assert_eq!(cmd(&["search", secret_word])["records"], json!([]));
+    assert_eq!(
+        cmd(&["search", secret_word, "--history"])["records"],
+        json!([])
+    );
+    assert_eq!(cmd(&["inspect", "秘密の別名"])["records"], json!([]));
+    assert_eq!(cmd(&["search", "秘密まとめ"])["wiki"], json!([]));
+    let db_bytes = std::fs::read(dir.join("irminsul.sqlite3")).unwrap();
+    assert!(
+        !db_bytes
+            .windows(secret_word.len())
+            .any(|w| w == secret_word.as_bytes()),
+        "forgotten text must not remain in database bytes"
+    );
+
+    // check --full（FTS5 integrity-check を含む）と backup に合格する。
+    assert_eq!(cmd(&["check", "--full"])["fts_verified"], true);
+    cmd(&["backup"]);
+
+    // 同じ主張の再登録・再送は forgotten_claim で復活を阻止する。
+    first_req["request_id"] = json!(Uuid::new_v4());
+    assert_eq!(
+        cli(&dir, &["record"], Some(&first_req)).unwrap_err(),
+        "forgotten_claim"
+    );
+    edit["request_id"] = json!(Uuid::new_v4());
+    assert_eq!(
+        cli(&dir, &["correct"], Some(&edit)).unwrap_err(),
+        "not_found"
+    );
+
+    // 欠番がある状態でも 100 件超の changes / finish-dream が実件数ベースで通る。
+    let mut ids = Vec::new();
+    for i in 0..105 {
+        let mut req = record();
+        req["topic"] = json!(format!("bulk-{i}"));
+        req["aliases"] = json!([]);
+        req["fact"]["text"] = json!(format!("記録-{i}"));
+        ids.push(
+            cli(&dir, &["record"], Some(&req)).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    // 途中の 10 件を物理削除して dream_changes.seq に欠番を作る。
+    for id in &ids[0..10] {
+        cmd(&["forget", id, "--reason", "欠番テスト"]);
+    }
+    let page1 = cmd(&["changes", "--since-last-dream"]);
+    assert_eq!(page1["changes"].as_array().unwrap().len(), 95);
+    assert!(page1["through"].as_i64().unwrap() - page1["after"].as_i64().unwrap() > 100);
+    cmd(&[
+        "finish-dream",
+        &page1["after"].to_string(),
+        &page1["through"].to_string(),
+    ]);
+    assert_eq!(cmd(&["stats"])["pending_changes"], 0);
 }

@@ -71,6 +71,8 @@ pub enum Revision {
     },
     /// 代わりの主張を作らず誤りを撤回する。
     Retract { source: Source },
+    /// 後続記録のない撤回済み記録を同じ履歴系列のまま復帰させる。
+    Restore { source: Source },
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
