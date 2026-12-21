@@ -132,6 +132,8 @@ cargo run --locked -- --http --listen 127.0.0.1:8765 "$data_dir"
 
 Point each MCP client to `http://127.0.0.1:8765/mcp` with `Authorization: Bearer <token>` (pass tokens via client secret settings, never paste them into chats).
 
+For remote MCP over Tailscale Serve or another private HTTPS reverse proxy, pass the external host to `--allow-host` when starting Irminsul. Include a non-default HTTPS port, for example `--allow-host memory.example.net:18443`. See [MCP behind an HTTPS reverse proxy](docs/runtime.md#https-プロキシ経由の-mcp) (Japanese).
+
 ### Official `irminsul` Skill
 
 The [`irminsul` Skill](.agents/skills/irminsul/SKILL.md) (Japanese) guides agents on source attribution, distinguishing corrections from state changes, and proactive recording.

@@ -218,7 +218,12 @@ async fn authenticate(
     next.run(request).await
 }
 
-fn app(db: Connection, agents: Vec<Agent>, enable_api: bool) -> Result<Router, SetupError> {
+fn app(
+    db: Connection,
+    agents: Vec<Agent>,
+    enable_api: bool,
+    allowed_mcp_hosts: &[String],
+) -> Result<Router, SetupError> {
     let mut names = HashSet::new();
     let mut services = HashMap::new();
     if agents.is_empty() {
@@ -233,10 +238,12 @@ fn app(db: Connection, agents: Vec<Agent>, enable_api: bool) -> Result<Router, S
     let db = prepare(db)?;
     for agent in agents {
         let server = Akasha::new(db.clone(), agent.name.clone());
-        let config = StreamableHttpServerConfig::default()
+        let mut config = StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
             .with_json_response(true)
             .enforce_origin_validation();
+        // リバースプロキシは外部の Host を転送する。既定のループバックに指定分だけを足す。
+        config.allowed_hosts.extend_from_slice(allowed_mcp_hosts);
         let mcp =
             StreamableHttpService::new(move || Ok(server.clone()), Default::default(), config);
         if services
@@ -302,6 +309,18 @@ fn parse_listen(raw: &str) -> Result<std::net::SocketAddr, SetupError> {
     Ok(addr)
 }
 
+fn parse_mcp_host(raw: &str) -> Result<String, SetupError> {
+    const ERROR: &str = "--allow-host requires an exact MCP host or host:port";
+    let authority: axum::http::uri::Authority = raw.parse().map_err(|_| ERROR)?;
+    if authority.host().is_empty()
+        || raw.contains(['@', '*'])
+        || (raw.len() > authority.host().len() && authority.port_u16().is_none())
+    {
+        return Err(ERROR.into());
+    }
+    Ok(authority.to_string())
+}
+
 fn run() -> Result<(), SetupError> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if matches!(args.as_slice(), [flag] if flag == "--help" || flag == "-h") {
@@ -323,6 +342,7 @@ fn run() -> Result<(), SetupError> {
     let mut stdio = false;
     let mut http = false;
     let mut enable_api = false;
+    let mut allowed_mcp_hosts = Vec::new();
     let mut listen: Option<String> = None;
     let mut path = None;
     let mut iter = args.iter();
@@ -333,6 +353,12 @@ fn run() -> Result<(), SetupError> {
             http = true;
         } else if arg == "--api" {
             enable_api = true;
+        } else if arg == "--allow-host" {
+            let value = iter
+                .next()
+                .and_then(|v| v.to_str())
+                .ok_or("--allow-host requires an exact MCP host or host:port")?;
+            allowed_mcp_hosts.push(parse_mcp_host(value)?);
         } else if arg == "--listen" {
             let value = iter
                 .next()
@@ -348,8 +374,8 @@ fn run() -> Result<(), SetupError> {
     let Some(path) = path else {
         return Err(cli::USAGE.into());
     };
-    if stdio && (http || enable_api || listen.is_some()) {
-        return Err("cannot combine --stdio with --http, --api, or --listen".into());
+    if stdio && (http || enable_api || listen.is_some() || !allowed_mcp_hosts.is_empty()) {
+        return Err("cannot use --stdio with HTTP server options".into());
     }
     let listen = if stdio {
         None
@@ -360,7 +386,7 @@ fn run() -> Result<(), SetupError> {
         Some(parse_listen(&raw)?)
     };
     let dir = workspace::data_dir(Path::new(path))?;
-    serve(&dir, stdio, listen, enable_api)
+    serve(&dir, stdio, listen, enable_api, &allowed_mcp_hosts)
 }
 
 #[tokio::main]
@@ -369,6 +395,7 @@ async fn serve(
     stdio: bool,
     listen: Option<std::net::SocketAddr>,
     enable_api: bool,
+    allowed_mcp_hosts: &[String],
 ) -> Result<(), SetupError> {
     let database = dir.join(workspace::DB);
     if stdio {
@@ -385,7 +412,12 @@ async fn serve(
     let bytes = workspace::read_private_file(&dir.join("agents.json"))?;
     let agents = serde_json::from_slice(&bytes)
         .map_err(|_| "invalid agents.json: expected an array of {name, token}. All connections have full memory access.")?;
-    let router = app(Connection::open(database)?, agents, enable_api)?;
+    let router = app(
+        Connection::open(database)?,
+        agents,
+        enable_api,
+        allowed_mcp_hosts,
+    )?;
     let addr = listen.expect("HTTP mode requires a listen address");
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;

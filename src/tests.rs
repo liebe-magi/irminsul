@@ -19,7 +19,13 @@ fn agent(name: &str) -> Agent {
 }
 
 async fn start(agents: Vec<Agent>, enable_api: bool) -> String {
-    let app = app(Connection::open_in_memory().unwrap(), agents, enable_api).unwrap();
+    let app = app(
+        Connection::open_in_memory().unwrap(),
+        agents,
+        enable_api,
+        &[],
+    )
+    .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -166,6 +172,64 @@ async fn http_requires_a_registered_token() {
     );
     assert!(connect(&url, Uuid::new_v4().to_string()).await.is_err());
     connect(&url, token).await.unwrap();
+}
+
+#[tokio::test]
+async fn mcp_accepts_only_the_configured_proxy_host_and_keeps_origin_validation() {
+    let a = agent("a");
+    let token = a.token.clone();
+    let hostname = "memory.example.net:18443";
+    let router = app(
+        Connection::open_in_memory().unwrap(),
+        vec![a],
+        false,
+        &[parse_mcp_host(hostname).unwrap()],
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let initialize = |host| {
+        client
+            .post(&url)
+            .bearer_auth(&token)
+            .header("Host", host)
+            .header("Accept", "application/json, text/event-stream")
+            .json(
+                &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                    "protocolVersion":"2025-06-18","capabilities":{},
+                    "clientInfo":{"name":"test","version":"1"}
+                }}),
+            )
+    };
+    for host in [hostname, "127.0.0.1"] {
+        assert_eq!(initialize(host).send().await.unwrap().status(), 200);
+    }
+    for host in [
+        "example.net:18443",
+        "memory.example.net",
+        "memory.example.net:443",
+    ] {
+        assert_eq!(initialize(host).send().await.unwrap().status(), 403);
+    }
+    assert_eq!(
+        initialize(hostname)
+            .header("Origin", "https://memory.example.net:18443")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    for invalid in [
+        "*",
+        "https://memory.example.net",
+        "user@memory.example.net",
+        "example.net:70000",
+    ] {
+        assert!(parse_mcp_host(invalid).is_err(), "{invalid}");
+    }
 }
 
 #[test]
@@ -856,7 +920,7 @@ async fn http_server_enables_wal_on_file_database() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("irminsul.sqlite3");
     let a = agent("a");
-    let _router = app(Connection::open(&db_path).unwrap(), vec![a], false).unwrap();
+    let _router = app(Connection::open(&db_path).unwrap(), vec![a], false, &[]).unwrap();
     let check = Connection::open(&db_path).unwrap();
     let mode: String = check
         .query_row("PRAGMA journal_mode", [], |r| r.get(0))
@@ -875,7 +939,8 @@ async fn http_server_refuses_older_schema_without_enabling_wal_and_repairs_missi
         app(
             Connection::open(&old_path).unwrap(),
             vec![agent("a")],
-            false
+            false,
+            &[]
         )
         .is_err()
     );

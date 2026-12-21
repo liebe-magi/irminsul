@@ -9,9 +9,10 @@ use serde_json::Value;
 use std::{io, path::Path};
 
 pub const USAGE: &str = "\
-irminsul [--stdio | --http [--api] [--listen <addr:port>]] <data-directory>
+irminsul [--stdio | --http [--api] [--listen <addr:port>] [--allow-host <host[:port]>]] <data-directory>
                                                Start MCP (default: HTTP 127.0.0.1:8765)
                                                --api also enables the JSON API on the HTTP listener
+                                               --allow-host adds a Host forwarded by a reverse proxy
 irminsul init <new-directory> <name>           Create a local stdio workspace
 irminsul restore <backup> <new-directory> <name>
 irminsul version                               Show server version, schema, and Skill hashes

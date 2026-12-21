@@ -133,6 +133,8 @@ direnv exec . cargo run --locked -- --http --listen 127.0.0.1:8765 "$data_dir"
 
 各 MCP クライアントで接続先を `http://127.0.0.1:8765/mcp`、`Authorization: Bearer <token>` に各トークンを設定します（トークンは会話に貼らず、クライアントの秘密情報設定で渡してください）。
 
+別端末から Tailscale Serve などの HTTPS プロキシ経由で MCP を使う場合は、サーバー起動時に `--allow-host` で外部のホスト名を指定します。既定以外のポートを使う場合は `--allow-host memory.example.net:18443` のように含めます。[HTTPS プロキシ経由の MCP](docs/runtime.md#https-プロキシ経由の-mcp)
+
 1. `agent-a` に「架空のカメラ camera-a の色は白。出典は試験会話1。覚えておいて」と伝える。
 2. `agent-b` に「camera-a の色と出典を調べて」と尋ねる。
 3. `agent-b` に「白は言い間違い。試験会話2の申告で銀色に訂正して」と伝え、`agent-a` から現在の色と訂正履歴を確認する。

@@ -151,6 +151,10 @@ Mac mini上の一つの常駐サービスに、手元のエージェントと別
 
 リモートでも接続元を認証し、本人が登録した接続元だけを受け付ける。[MCPの認可仕様](https://modelcontextprotocol.io/specification/latest/basic/authorization)と各クライアントの対応を実機で確認する。ツール引数に書かれたエージェント名を本人確認に使わない。
 
+### HTTPS プロキシ経由の MCP
+
+Tailscale Serve などのリバースプロキシが外部の `Host` を転送する場合は、HTTP MCP の起動時に `--allow-host` を指定する。クライアントに案内する HTTPS URL のホスト名を使い、既定以外のポートは `--allow-host memory.example.net:18443` のように含める。複数のホストが必要な場合はフラグを繰り返す。既定のループバックは引き続き利用でき、ブラウザからの Origin 付きリクエストは拒否する。MCP クライアントは HTTPS URL の `/mcp` に接続し、接続元専用の Bearer トークンを送る。
+
 ### MCP を使わない別端末からの接続
 
 クライアントのローカル Skill が `irminsul remote` を呼び、HTTPS でサーバーの JSON API に接続する。クライアント端末には DB や世界樹の作業ディレクトリを置く必要がない。
