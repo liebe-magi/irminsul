@@ -154,6 +154,20 @@ cp -n .agents/skills/irminsul/SKILL.md "$project/.agents/skills/irminsul/"
 
 個人の世界樹では、接続を許可したすべてのエージェントが同じ記録を読み書き・訂正・撤回でき、履歴指定で撤回済み記録も読めます。**信頼する接続元だけを登録してください。** 旧形式の `permissions` が残っていると起動できません（[旧設定からの移行](docs/runtime.md#旧設定からの移行)）。
 
+## MCP を使わず別端末から接続する
+
+データを保管する端末で `agents.json` を用意し、`irminsul --http --api <データディレクトリ>` で起動します。Irminsul の待ち受けはループバックです。Tailscale Serve などのプライベートな HTTPS リバースプロキシを通し、信頼する接続元ごとにトークンを発行します。リモート CLI のアクセス範囲は MCP と共通です。
+
+クライアント端末には Irminsul のバイナリを配置し、[`irminsul-remote` Skill](.agents/skills/irminsul-remote/SKILL.md) を各クライアントのローカル Skill ディレクトリへコピーします。エージェントを起動する環境に以下を設定します。
+
+```fish
+set -x IRMINSUL_REMOTE_URL https://memory.example.net
+set -x IRMINSUL_REMOTE_TOKEN_FILE "$HOME/.config/irminsul/remote.token"
+irminsul remote search 'カメラ'
+```
+
+トークンファイルにはトークンを1件だけ保存し、`chmod 600` で本人だけが読めるようにします。トピック・別名・記録 ID の取得には `remote inspect` を使います。`remote record` と `remote correct` はローカル CLI と同じ JSON を標準入力で受け付けます。[構成例と API の仕様](docs/runtime.md#mcp-を使わない別端末からの接続)を参照してください。
+
 ---
 
 ## 詳しい使い方

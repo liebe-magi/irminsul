@@ -145,11 +145,33 @@ Paimon の有無で返す記録や Wiki の扱いは変わらない。連携試�
 
 DB には履歴、再送用の応答、整理の完了位置、登録した Wiki 本文・確認事項・根拠・索引、資料の保管先・各版のハッシュ・確認状況も含まれる。原本、作業用 Markdown、作業報告、保留ファイル、認証設定、実行ファイルは含まれない。復元先は新しいローカル用の設定と Skill で初期化する。作業ファイルは別途保全し、復元した DB の版と突き合わせる。端末障害に備えるにはバックアップを別の保存先にも保管する。
 
-## 1. リモート接続の計画
+## 1. リモート接続
 
 Mac mini上の一つの常駐サービスに、手元のエージェントと別環境のエージェントが接続する。開発中はローカルで検証し、リモート接続にはTailscale内のHTTPSと [MCPのStreamable HTTP](https://modelcontextprotocol.io/specification/latest/basic/transports) を候補とする。
 
 リモートでも接続元を認証し、本人が登録した接続元だけを受け付ける。[MCPの認可仕様](https://modelcontextprotocol.io/specification/latest/basic/authorization)と各クライアントの対応を実機で確認する。ツール引数に書かれたエージェント名を本人確認に使わない。
+
+### MCP を使わない別端末からの接続
+
+クライアントのローカル Skill が `irminsul remote` を呼び、HTTPS でサーバーの JSON API に接続する。クライアント端末には DB や世界樹の作業ディレクトリを置く必要がない。
+
+1. サーバーのデータディレクトリに通常の HTTP 用 `agents.json` を用意する。接続元ごとに十分にランダムなトークンを登録し、秘密を安全に配布する。保護対象や利用者が異なる環境はそれぞれ別のデータディレクトリと認証設定を使う。
+2. サーバー上で `irminsul --http --api --listen 127.0.0.1:8765 <データディレクトリ>` を実行する。既存の `/mcp` と同じ待ち受けに `/api/v1/memory` を追加する。`--api` を指定しない場合、JSON API は無効。
+3. 接続を許可したネットワークの HTTPS リバースプロキシからループバックへ転送する。例として、[Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve) が利用できる環境で `tailscale serve --bg 8765` を実行し、表示された HTTPS のホスト名を使う。この例では MCP と JSON API の両方が tailnet 内で公開される。ネットワークの接続範囲を制限し、プロキシのログに Authorization ヘッダーや本文を残さない。
+4. クライアントに Irminsul バイナリと [ローカル用 Skill](../.agents/skills/irminsul-remote/SKILL.md) を配置する。対応するクライアントの Skill フォルダに `irminsul-remote/SKILL.md` としてコピーし、`irminsul skill check <SKILL.md のパス> remote` で版を確認できる。
+5. クライアントのエージェントが起動する環境で `IRMINSUL_REMOTE_URL` に HTTPS のオリジン（例 `https://memory.example.net`）、`IRMINSUL_REMOTE_TOKEN_FILE` にトークン1件を保存した通常ファイル（権限 `0600`）のパスを指定する。認証情報を URL やコマンド引数に載せない。
+
+CLI は OS の信頼ストアで証明書とホスト名を検証する。運用者から受領した専用 CA を使う場合は、任意の `IRMINSUL_REMOTE_CA_FILE` にその PEM 証明書のパスを指定できる。この場合は指定した CA だけを信頼する。HTTP を許すのはクライアントから見たループバック IP のみ。リダイレクトや書き込みの自動再送は行わない。
+
+JSON API は Bearer 認証を使い、`POST /api/v1/memory` に `Content-Type: application/json` で次の形式を送る。
+
+```json
+{"operation":"get","arguments":{"key":"camera-a"}}
+```
+
+`operation` は `search`、`get`、`record`、`correct` のいずれか。`arguments` は対応する下記 MCP ツールと同じ。成功時の本文はツールの構造化結果と同じ JSON。エラーは HTTP ステータスで区別し、アプリケーションのエラーでは `{"error":"version_conflict"}` のようにコードを返す。書き込みの応答を失った場合に再送するなら、元の JSON と `request_id` を使う。認証された接続元が記録者となり、4操作のアクセス範囲は MCP と共通。Dreaming 用の管理操作、原本の読み出し、物理削除は JSON API の対象外。
+
+### MCP と JSON API が共有する記憶操作
 
 | MCPツール | 入力の要点 | 返すもの |
 |---|---|---|

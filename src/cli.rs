@@ -1,4 +1,4 @@
-use crate::{SetupError, local_actor, skill, sources, workspace};
+use crate::{SetupError, local_actor, remote, skill, sources, workspace};
 use irminsul::{
     dreaming,
     model::{Get, Search},
@@ -9,12 +9,18 @@ use serde_json::Value;
 use std::{io, path::Path};
 
 pub const USAGE: &str = "\
-irminsul [--stdio | --http [--listen <addr:port>]] <data-directory>   Start MCP (default: HTTP 127.0.0.1:8765)
+irminsul [--stdio | --http [--api] [--listen <addr:port>]] <data-directory>
+                                               Start MCP (default: HTTP 127.0.0.1:8765)
+                                               --api also enables the JSON API on the HTTP listener
 irminsul init <new-directory> <name>           Create a local stdio workspace
 irminsul restore <backup> <new-directory> <name>
 irminsul version                               Show server version, schema, and Skill hashes
-irminsul skill show [irminsul | dreaming]      Show embedded Skill Markdown and SHA-256
-irminsul skill check <file> [irminsul | dreaming]
+irminsul skill show [irminsul | remote | dreaming]
+irminsul skill check <file> [irminsul | remote | dreaming]
+irminsul remote search <query> [--history | --at <RFC3339>]
+irminsul remote inspect <key> [--history | --at <RFC3339>]
+irminsul remote record | correct               Read arguments from stdin; uses IRMINSUL_REMOTE_URL
+                                               and IRMINSUL_REMOTE_TOKEN_FILE for all remote commands
 irminsul [--dir <data-directory>] <command>    Default: working directory
 
   stats | check [--full] | backup [--output <path>]
@@ -48,6 +54,7 @@ pub fn is_command(arg: &str) -> bool {
             | "restore"
             | "version"
             | "skill"
+            | "remote"
             | "--dir"
             | "stats"
             | "check"
@@ -135,6 +142,25 @@ fn parse_forget<'a>(
     Ok((id, chain, dry_run, reason))
 }
 
+pub fn lookup_args(command: &str, key: &str, flags: &[&str]) -> Result<Lookup, SetupError> {
+    let (at, history) = match flags {
+        [] => (None, false),
+        ["--history"] => (None, true),
+        ["--at", time] => (Some(time.parse()?), false),
+        _ => return Err(USAGE.into()),
+    };
+    let key = key.to_owned();
+    Ok(if command == "inspect" {
+        Lookup::Get(Get { key, at, history })
+    } else {
+        Lookup::Search(Search {
+            query: key,
+            at,
+            history,
+        })
+    })
+}
+
 pub fn run(args: &[&str]) -> Result<Value, SetupError> {
     let (dir, args) = match args {
         ["init", dir, actor] => return workspace::initialize(Path::new(dir), actor, None),
@@ -146,6 +172,7 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
         ["skill", "show", kind] => return skill::show(kind),
         ["skill", "check", path] => return skill::check_file(Path::new(path), "irminsul"),
         ["skill", "check", path, kind] => return skill::check_file(Path::new(path), kind),
+        ["remote", rest @ ..] => return remote::run(rest),
         ["--dir", dir, rest @ ..] => (*dir, rest),
         _ => (".", args),
     };
@@ -252,24 +279,8 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
             after.parse()?,
             through.parse()?,
         )?,
-        ["inspect" | "search", key, flags @ ..] => {
-            let (at, history) = match flags {
-                [] => (None, false),
-                ["--history"] => (None, true),
-                ["--at", time] => (Some(time.parse()?), false),
-                _ => return Err(USAGE.into()),
-            };
-            let key = (*key).to_owned();
-            let lookup = if args[0] == "inspect" {
-                Lookup::Get(Get { key, at, history })
-            } else {
-                Lookup::Search(Search {
-                    query: key,
-                    at,
-                    history,
-                })
-            };
-            store::lookup(&db, lookup)?
+        [command @ ("inspect" | "search"), key, flags @ ..] => {
+            store::lookup(&db, lookup_args(command, key, flags)?)?
         }
         ["record"] => store::record(
             &mut db,

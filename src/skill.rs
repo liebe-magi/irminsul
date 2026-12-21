@@ -17,6 +17,7 @@ use std::path::Path;
 // 実行時にデータディレクトリを探索せず、公式 Skill だけを配信する。
 const URI: &str = "skill://irminsul/SKILL.md";
 const MARKDOWN: &str = include_str!("../.agents/skills/irminsul/SKILL.md");
+const REMOTE_MARKDOWN: &str = include_str!("../.agents/skills/irminsul-remote/SKILL.md");
 const DREAMING_MARKDOWN: &str = include_str!("../assets/irminsul-dreaming/SKILL.md");
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -26,8 +27,9 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 pub fn embedded(kind: &str) -> Result<(&'static str, &'static str), SetupError> {
     match kind {
         "irminsul" => Ok(("irminsul", MARKDOWN)),
+        "remote" | "irminsul-remote" => Ok(("irminsul-remote", REMOTE_MARKDOWN)),
         "dreaming" | "irminsul-dreaming" => Ok(("irminsul-dreaming", DREAMING_MARKDOWN)),
-        _ => Err("expected skill name 'irminsul' or 'dreaming'".into()),
+        _ => Err("expected skill name 'irminsul', 'remote', or 'dreaming'".into()),
     }
 }
 
@@ -38,6 +40,7 @@ pub fn version_info() -> Value {
         "schema": irminsul::store::SCHEMA,
         "skills": {
             "irminsul": sha256_hex(MARKDOWN.as_bytes()),
+            "irminsul-remote": sha256_hex(REMOTE_MARKDOWN.as_bytes()),
             "irminsul-dreaming": sha256_hex(DREAMING_MARKDOWN.as_bytes())
         }
     })

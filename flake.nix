@@ -9,7 +9,8 @@
         let pkgs = nixpkgs.legacyPackages.${system};
         in {
           default = pkgs.mkShell {
-            packages = with pkgs; [ cargo rustc rustfmt clippy sqlite ];
+            packages = with pkgs; [ cargo rustc rustfmt clippy sqlite ]
+              ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.openssl pkgs.pkg-config ];
           };
         });
   };

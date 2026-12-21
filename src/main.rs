@@ -1,4 +1,6 @@
+mod api;
 mod cli;
+mod remote;
 mod skill;
 mod sources;
 #[cfg(test)]
@@ -12,10 +14,11 @@ use std::{
 };
 
 use axum::{
-    Router,
-    extract::Request,
+    Extension, Router,
+    extract::{Request, State},
     http::{StatusCode, header::AUTHORIZATION},
-    response::IntoResponse,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::any,
 };
 use irminsul::{model::*, store};
@@ -39,6 +42,18 @@ use store::Lookup;
 struct Agent {
     name: String,
     token: String,
+}
+
+type McpService = StreamableHttpService<Akasha, LocalSessionManager>;
+
+#[derive(Clone)]
+struct HttpAgent {
+    name: String,
+    mcp: McpService,
+}
+
+fn valid_token(token: &str) -> bool {
+    token.len() >= 32 && token.bytes().all(|b| b.is_ascii_graphic())
 }
 
 // stdio はローカルの起動者を信頼する。HTTP の認証設定とは別に明示的に許可する。
@@ -68,23 +83,32 @@ impl Akasha {
         &self,
         operation: impl FnOnce(&mut Connection, &str) -> Result<Value, store::Error> + Send + 'static,
     ) -> CallToolResult {
-        let db = self.db.clone();
-        let actor = self.actor.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let Ok(mut db) = db.lock() else {
-                return Err(());
-            };
-            Ok(operation(&mut db, &actor))
-        })
-        .await;
-        match result {
-            Ok(Ok(Ok(data))) => CallToolResult::structured(data),
-            Ok(Ok(Err(err))) => CallToolResult::structured_error(json!({"error":err.to_string()})),
-            Ok(Err(())) | Err(_) => {
-                CallToolResult::structured_error(json!({"error":"storage_error"}))
-            }
+        match run_store(self.db.clone(), self.actor.clone(), operation).await {
+            Ok(data) => CallToolResult::structured(data),
+            Err(err) => CallToolResult::structured_error(json!({"error":err.to_string()})),
         }
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ExecutionError {
+    #[error("storage_error")]
+    Unavailable,
+    #[error(transparent)]
+    Store(#[from] store::Error),
+}
+
+async fn run_store(
+    db: Arc<Mutex<Connection>>,
+    actor: String,
+    operation: impl FnOnce(&mut Connection, &str) -> Result<Value, store::Error> + Send + 'static,
+) -> Result<Value, ExecutionError> {
+    tokio::task::spawn_blocking(move || {
+        let mut db = db.lock().map_err(|_| ExecutionError::Unavailable)?;
+        Ok(operation(&mut db, &actor)?)
+    })
+    .await
+    .map_err(|_| ExecutionError::Unavailable)?
 }
 
 #[tool_router]
@@ -174,57 +198,77 @@ fn prepare(mut db: Connection) -> Result<Arc<Mutex<Connection>>, SetupError> {
     Ok(Arc::new(Mutex::new(db)))
 }
 
-fn app(db: Connection, agents: Vec<Agent>) -> Result<Router, SetupError> {
+type HttpAgents = Arc<HashMap<sha2::digest::Output<Sha256>, HttpAgent>>;
+
+async fn authenticate(
+    State(agents): State<HttpAgents>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let auth = request.headers_mut().remove(AUTHORIZATION);
+    let agent = auth
+        .as_ref()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .and_then(|token| agents.get(&Sha256::digest(token)));
+    let Some(agent) = agent else {
+        return (StatusCode::UNAUTHORIZED, [("www-authenticate", "Bearer")]).into_response();
+    };
+    request.extensions_mut().insert(agent.clone());
+    next.run(request).await
+}
+
+fn app(db: Connection, agents: Vec<Agent>, enable_api: bool) -> Result<Router, SetupError> {
     let mut names = HashSet::new();
     let mut services = HashMap::new();
     if agents.is_empty() {
         return Err("no agents configured".into());
     }
     for agent in &agents {
-        if agent.name.trim().is_empty()
-            || !names.insert(&agent.name)
-            || agent.token.len() < 32
-            || !agent.token.bytes().all(|b| b.is_ascii_graphic())
+        if agent.name.trim().is_empty() || !names.insert(&agent.name) || !valid_token(&agent.token)
         {
             return Err("invalid agent name or token".into());
         }
     }
     let db = prepare(db)?;
     for agent in agents {
-        let server = Akasha::new(db.clone(), agent.name);
+        let server = Akasha::new(db.clone(), agent.name.clone());
         let config = StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
             .with_json_response(true)
             .enforce_origin_validation();
-        let service: StreamableHttpService<Akasha, LocalSessionManager> =
+        let mcp =
             StreamableHttpService::new(move || Ok(server.clone()), Default::default(), config);
         if services
-            .insert(Sha256::digest(agent.token), service)
+            .insert(
+                Sha256::digest(agent.token),
+                HttpAgent {
+                    name: agent.name,
+                    mcp,
+                },
+            )
             .is_some()
         {
             return Err("duplicate token".into());
         }
     }
-    let services = Arc::new(services);
-    Ok(Router::new().route(
+    let router = Router::new().route(
         "/mcp",
-        any(move |mut request: Request| {
-            let services = services.clone();
-            async move {
-                let auth = request.headers_mut().remove(AUTHORIZATION);
-                let token = auth
-                    .as_ref()
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.strip_prefix("Bearer "));
-                match token.and_then(|t| services.get(&Sha256::digest(t))) {
-                    Some(service) => service.handle(request).await.into_response(),
-                    None => {
-                        (StatusCode::UNAUTHORIZED, [("www-authenticate", "Bearer")]).into_response()
-                    }
-                }
-            }
-        }),
-    ))
+        any(
+            |Extension(agent): Extension<HttpAgent>, request: Request| async move {
+                agent.mcp.handle(request).await.into_response()
+            },
+        ),
+    );
+    let router = if enable_api {
+        router.merge(api::router(db))
+    } else {
+        router
+    };
+    Ok(router.layer(middleware::from_fn_with_state(
+        Arc::new(services),
+        authenticate,
+    )))
 }
 
 fn local_actor(dir: &Path) -> Result<String, SetupError> {
@@ -278,6 +322,7 @@ fn run() -> Result<(), SetupError> {
     }
     let mut stdio = false;
     let mut http = false;
+    let mut enable_api = false;
     let mut listen: Option<String> = None;
     let mut path = None;
     let mut iter = args.iter();
@@ -286,6 +331,8 @@ fn run() -> Result<(), SetupError> {
             stdio = true;
         } else if arg == "--http" {
             http = true;
+        } else if arg == "--api" {
+            enable_api = true;
         } else if arg == "--listen" {
             let value = iter
                 .next()
@@ -301,8 +348,8 @@ fn run() -> Result<(), SetupError> {
     let Some(path) = path else {
         return Err(cli::USAGE.into());
     };
-    if stdio && (http || listen.is_some()) {
-        return Err("cannot combine --stdio with --http or --listen".into());
+    if stdio && (http || enable_api || listen.is_some()) {
+        return Err("cannot combine --stdio with --http, --api, or --listen".into());
     }
     let listen = if stdio {
         None
@@ -313,7 +360,7 @@ fn run() -> Result<(), SetupError> {
         Some(parse_listen(&raw)?)
     };
     let dir = workspace::data_dir(Path::new(path))?;
-    serve(&dir, stdio, listen)
+    serve(&dir, stdio, listen, enable_api)
 }
 
 #[tokio::main]
@@ -321,6 +368,7 @@ async fn serve(
     dir: &Path,
     stdio: bool,
     listen: Option<std::net::SocketAddr>,
+    enable_api: bool,
 ) -> Result<(), SetupError> {
     let database = dir.join(workspace::DB);
     if stdio {
@@ -337,11 +385,14 @@ async fn serve(
     let bytes = workspace::read_private_file(&dir.join("agents.json"))?;
     let agents = serde_json::from_slice(&bytes)
         .map_err(|_| "invalid agents.json: expected an array of {name, token}. All connections have full memory access.")?;
-    let router = app(Connection::open(database)?, agents)?;
+    let router = app(Connection::open(database)?, agents, enable_api)?;
     let addr = listen.expect("HTTP mode requires a listen address");
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     eprintln!("Irminsul http://{bound}/mcp");
+    if enable_api {
+        eprintln!("Irminsul JSON API http://{bound}{}", api::PATH);
+    }
     axum::serve(listener, router).await?;
     Ok(())
 }

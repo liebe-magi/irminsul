@@ -86,7 +86,7 @@ pub struct Correct {
     pub revision: Revision,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Search {
     pub query: String,
@@ -97,7 +97,7 @@ pub struct Search {
     pub history: bool,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Get {
     /// 記録UUID、対象スラッグ、または別名。別名が曖昧なら全候補を返す。

@@ -127,6 +127,8 @@ Wiki の作業ファイルはローカルで編集し、整理した版を CLI �
 
 世界樹のデータディレクトリと Paimon のプロファイルは別々に配置する。人格設定や索引を世界樹の原資料として自動収集しない。両者の連携には[既存の MCP](runtime.md#paimon) を使い、特定の個人リポジトリ、プロファイル形式、クライアントを世界樹の起動条件にしない。
 
+MCP が使えない別端末には、[ローカル Skill とリモート CLI](runtime.md#mcp-を使わない別端末からの接続)を提供する。HTTPS 経由の JSON API は検索・取得・記録・訂正を提供し、MCP と同じ記憶操作、認証、出典・履歴の扱いを共有する。データと管理操作はサーバー側に置く。
+
 ## 設計の参考にした資料
 
 - [Anthropic, The components of agent memory](https://www.anthropic.com/research/components-of-agent-memory) — 記録、記憶の表現、文脈への読み込み、後からの検証を分ける考え方。

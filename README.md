@@ -149,6 +149,20 @@ cp -n .agents/skills/irminsul/SKILL.md "$project/.agents/skills/irminsul/"
 
 Every authorized client connected to a personal Irminsul instance can read, write, correct, and retract shared records (and read retracted history via `history: true`). **Only register trusted clients.** Legacy `permissions` fields are rejected at startup; see [Migrating legacy config](docs/runtime.md#旧設定からの移行) (Japanese).
 
+## Connect from another computer without MCP
+
+On the computer that holds the database, start `irminsul --http --api <data-directory>` with the usual `agents.json`. Irminsul listens on loopback. Put it behind a private HTTPS reverse proxy, such as Tailscale Serve, and give each trusted client its own token. This gives the remote CLI the same memory access as an MCP connection.
+
+On the client computer, install the Irminsul binary and copy the [`irminsul-remote` Skill](.agents/skills/irminsul-remote/SKILL.md) into the client's local skills directory. Set these variables in the environment that launches the agent:
+
+```bash
+export IRMINSUL_REMOTE_URL=https://memory.example.net
+export IRMINSUL_REMOTE_TOKEN_FILE="$HOME/.config/irminsul/remote.token"
+irminsul remote search 'camera'
+```
+
+The token file contains one token and must be private (`chmod 600`). Use `remote inspect` for a topic, alias, or record ID. `remote record` and `remote correct` accept the same JSON as the local commands on stdin. See [server setup, TLS, and the API contract](docs/runtime.md#mcp-を使わない別端末からの接続) (Japanese).
+
 ---
 
 ## Detailed Usage

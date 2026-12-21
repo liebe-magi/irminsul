@@ -18,8 +18,8 @@ fn agent(name: &str) -> Agent {
     }
 }
 
-async fn start(agents: Vec<Agent>) -> String {
-    let app = app(Connection::open_in_memory().unwrap(), agents).unwrap();
+async fn start(agents: Vec<Agent>, enable_api: bool) -> String {
+    let app = app(Connection::open_in_memory().unwrap(), agents, enable_api).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -70,9 +70,9 @@ async fn two_mcp_clients_share_the_camera_timeline() {
     let a = agent("a");
     let b = agent("b");
     let tokens = (a.token.clone(), b.token.clone());
-    let url = start(vec![a, b]).await;
+    let url = start(vec![a, b], true).await;
     let a = connect(&url, tokens.0).await.unwrap();
-    let b = connect(&url, tokens.1).await.unwrap();
+    let b = connect(&url, tokens.1.clone()).await.unwrap();
     assert_eq!(a.list_all_tools().await.unwrap().len(), 4);
     let purchase = record("ＡＢＣ-123を購入");
     let saved = call(&a, "memory_record", purchase.clone()).await;
@@ -138,13 +138,27 @@ async fn two_mcp_clients_share_the_camera_timeline() {
     assert_eq!(current["records"][0]["id"], saved["id"]);
     assert_eq!(current["records"][2]["fact"]["text"], "売却済み");
     assert!(!current.to_string().contains("売却理由"));
+    let api_url = format!("{}{}", url.strip_suffix("/mcp").unwrap(), api::PATH);
+    let api_result: Value = reqwest::Client::new()
+        .post(api_url)
+        .bearer_auth(tokens.1)
+        .json(&json!({"operation":"get","arguments":{"key":"camera-a"}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(api_result, current);
 }
 
 #[tokio::test]
 async fn http_requires_a_registered_token() {
     let a = agent("a");
     let token = a.token.clone();
-    let url = start(vec![a]).await;
+    let url = start(vec![a], false).await;
     assert!(
         ().serve(StreamableHttpClientTransport::from_uri(url.clone()))
             .await
@@ -168,7 +182,7 @@ async fn concurrent_corrections_only_commit_once() {
     let a = agent("a");
     let b = agent("b");
     let tokens = (a.token.clone(), b.token.clone());
-    let url = start(vec![a, b]).await;
+    let url = start(vec![a, b], false).await;
     let a = connect(&url, tokens.0).await.unwrap();
     let b = connect(&url, tokens.1).await.unwrap();
     let original = call(&a, "memory_record", record("白いカメラ")).await;
@@ -624,7 +638,7 @@ async fn http_verifies_the_embedded_skill_and_rejects_unknown_uris() {
 
     let reader = agent("reader");
     let token = reader.token.clone();
-    let url = start(vec![reader]).await;
+    let url = start(vec![reader], false).await;
     let client = connect(&url, token).await.unwrap();
     let skills = client.list_all_skills().await.unwrap();
     assert_eq!(skills.len(), 1);
@@ -842,7 +856,7 @@ async fn http_server_enables_wal_on_file_database() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("irminsul.sqlite3");
     let a = agent("a");
-    let _router = app(Connection::open(&db_path).unwrap(), vec![a]).unwrap();
+    let _router = app(Connection::open(&db_path).unwrap(), vec![a], false).unwrap();
     let check = Connection::open(&db_path).unwrap();
     let mode: String = check
         .query_row("PRAGMA journal_mode", [], |r| r.get(0))
@@ -857,7 +871,14 @@ async fn http_server_refuses_older_schema_without_enabling_wal_and_repairs_missi
     let db = Connection::open(&old_path).unwrap();
     db.execute_batch(include_str!("schema.sql")).unwrap();
     drop(db);
-    assert!(app(Connection::open(&old_path).unwrap(), vec![agent("a")]).is_err());
+    assert!(
+        app(
+            Connection::open(&old_path).unwrap(),
+            vec![agent("a")],
+            false
+        )
+        .is_err()
+    );
     let check = Connection::open(&old_path).unwrap();
     let mode: String = check
         .query_row("PRAGMA journal_mode", [], |r| r.get(0))
