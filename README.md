@@ -8,7 +8,7 @@
 
 Irminsul is a persistent source of truth shared across multiple AI agents and clients (Codex, Claude Code, Antigravity, T3 Code, etc.) for a single user. Implemented in Rust and SQLite, it runs locally as an **MCP server** and **CLI**.
 
-> **Status**: v0.4.0 (schema v5). Ready for local personal use (remote exposure and automatic conversation ingestion are not yet in scope). Dual-licensed under `MIT OR Apache-2.0`.
+> **Status**: v0.4.0 (schema v6). Ready for local personal use (remote exposure and automatic conversation ingestion are not yet in scope). Dual-licensed under `MIT OR Apache-2.0`.
 >
 > **Language note**: Design documents (`docs/`), bundled Skills, and generated workspace templates are currently written in Japanese. Modern LLMs handle them directly; English localization is left for future work.
 
@@ -77,6 +77,8 @@ cd "$work/tree"
 ```
 
 ### 2. Record and inspect your first memory
+
+`topic` is optional. Omit it to save a fact before you know where it belongs. Add `mentions` for unresolved names or `entity_ids` for confirmed entity UUIDs. Existing topics and their Wiki pages still work. To upgrade, [back up and restore to a fresh directory](#backup-schema-migration-and-explicit-forgetting).
 
 ```bash
 printf '%s\n' '{"request_id":"2ab15b12-510b-428f-bacb-36f0b70a4314","topic":"camera-a","fact":{"text":"Camera color is white","source":{"kind":"statement","reference":"test-chat-1"}}}' | irminsul record
@@ -183,6 +185,7 @@ Omit `--dir <data-directory>` to operate on the current working directory.
 | `irminsul dream-lock [--ttl <s> \| --renew <token>]` / `dream-unlock` | Acquire, extend, or release the cooperative Dreaming lock |
 | `irminsul source-register` / `source-index` / `source-read` / `source-finish` | Register, verify, read, and mark reviewed Markdown editions under `sources/` |
 | `irminsul wiki-index` / `wiki-publish` / `wiki-unpublish` | List, publish (JSON via stdin), or unpublish grounded Wiki pages |
+| `irminsul entity-index` / `entity-edit` | List entities and unresolved records, or [identify, rename, merge and unmerge entities](docs/runtime.md#対象の同定) locally via JSON on stdin |
 | `irminsul topic-rename <old> <new>` / `alias-remove <alias> <topic>` | Rename a topic (preserving the old slug as an alias) or remove an alias |
 | `irminsul backup [--output <path>]` / `restore <backup> <dir> <name>` | Create an online SQLite backup or restore/upgrade into a new directory |
 | `irminsul forget <id> [--chain] [--dry-run] [--reason <text> --yes]` | Irreversibly delete a record (or revision chain) and its FTS/Wiki traces |

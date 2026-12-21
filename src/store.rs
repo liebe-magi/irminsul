@@ -38,7 +38,7 @@ pub enum Error {
 }
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
-pub const SCHEMA: i64 = 5;
+pub const SCHEMA: i64 = 6;
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// DB ヘッダを書き換えずに接続オプション（待機時間と外部キー制約）だけを設定する。
@@ -91,6 +91,9 @@ pub fn migrate(db: &mut Connection) -> Result<()> {
     } else {
         // 中間開発版の v5 DB に forget_meta が欠落している場合も冪等に修復する。
         ensure_forget_meta_in_tx(&tx)?;
+    }
+    if version < 6 {
+        tx.execute_batch(include_str!("entities.sql"))?;
     }
     tx.commit()?;
     enable_wal(db)?;
@@ -427,6 +430,14 @@ fn check_not_forgotten(
         valid_from,
         occurred_at.as_deref(),
     );
+    // 分類を付け外ししただけの再投入も防ぐ。異なる既存トピック同士は区別する。
+    let alternate = claim_hash(
+        &salt,
+        if topic.is_empty() { "\0classified" } else { "" },
+        &searchable,
+        valid_from,
+        occurred_at.as_deref(),
+    );
     let doc_hash = fact.source.document.as_ref().map(|doc| {
         document_claim_hash(
             &salt,
@@ -439,8 +450,8 @@ fn check_not_forgotten(
         )
     });
     if tx
-        .prepare("SELECT 1 FROM forgotten_claims WHERE claim_hash=?1 OR claim_hash=?2")?
-        .exists(params![base_hash, doc_hash.as_deref().unwrap_or("")])?
+        .prepare("SELECT 1 FROM forgotten_claims WHERE claim_hash IN (?1,?2,?3)")?
+        .exists(params![base_hash, doc_hash, alternate])?
     {
         return Err(Error::Forgotten);
     }
@@ -449,8 +460,10 @@ fn check_not_forgotten(
 
 pub fn record(db: &mut Connection, actor: &str, req: Record) -> Result<Value> {
     write(db, actor, req.request_id, &req, |tx| {
-        let topic = normalize(&req.topic);
-        check(&topic)?;
+        let topic = req.topic.as_deref().map(normalize).unwrap_or_default();
+        if req.topic.is_some() || !req.aliases.is_empty() {
+            check(&topic)?;
+        }
         validate_source(tx, &req.fact.source)?;
         let searchable = normalize(&req.fact.text);
         let valid_from = req.valid_from.map(timestamp);
@@ -507,6 +520,13 @@ pub fn record(db: &mut Connection, actor: &str, req: Record) -> Result<Value> {
             chain: None,
         }
         .insert(tx, actor, &timestamp(Utc::now()))?;
+        crate::entities::attach(
+            tx,
+            actor,
+            response["id"].as_str().unwrap(),
+            &req.mentions,
+            &req.entity_ids,
+        )?;
         if !ambiguous.is_empty() {
             response["ambiguous_aliases"] = json!(ambiguous);
         }
@@ -714,6 +734,7 @@ pub fn forget(
 
     let target_ids: Vec<String> = targets.iter().map(|t| t.0.clone()).collect();
     let target_ids_json = serde_json::to_string(&target_ids)?;
+    let removed_entities = crate::entities::forget_targets(&tx, &target_ids_json)?;
     let target_topics: std::collections::HashSet<String> =
         targets.iter().map(|t| t.1.clone()).collect();
     let chain_total: i64 = tx.query_row(
@@ -757,6 +778,7 @@ pub fn forget(
             "irreversible": true,
             "warning": "物理削除は不可逆で復旧できません。実行前に irminsul backup でバックアップを取得し、--reason には忘却対象の本文や固有名詞を書かないでください。",
             "target_ids": target_ids,
+            "removed_entities": removed_entities,
             "remaining_chain_records": remaining_chain_records,
             "unpublished_wiki_topics": unpublished_wiki,
             "affected_dream_runs": affected_seqs,
@@ -818,6 +840,19 @@ pub fn forget(
             "INSERT OR IGNORE INTO forgotten_claims(claim_hash, forgotten_at) VALUES (?1,?2)",
             params![base_hash, now],
         )?;
+        if !topic.is_empty() {
+            let classified = claim_hash(
+                &salt,
+                "\0classified",
+                searchable,
+                valid_from.as_deref(),
+                occurred.as_deref(),
+            );
+            tx.execute(
+                "INSERT OR IGNORE INTO forgotten_claims(claim_hash, forgotten_at) VALUES (?1,?2)",
+                params![classified, now],
+            )?;
+        }
         if let Some(doc_id) = fact["source"]["document"]["id"].as_str() {
             let reference = fact["source"]["reference"].as_str().unwrap_or("");
             let doc_hash = document_claim_hash(
@@ -879,6 +914,10 @@ pub fn forget(
         [&target_ids_json],
     )?;
 
+    for id in &removed_entities {
+        tx.execute("DELETE FROM entities WHERE id=?1", [id])?;
+    }
+
     // 5. 対象記録に関わる receipts と、残存記録が 0 件になったトピックの別名を掃除する。
     let removed_receipts = tx.execute(
         "DELETE FROM receipts
@@ -930,6 +969,7 @@ pub fn forget(
     let mut out = json!({
         "irreversible": true,
         "forgotten_ids": target_ids,
+        "removed_entities": removed_entities,
         "remaining_chain_records": remaining_chain_records,
         "unpublished_wiki_topics": unpublished_wiki,
         "adjusted_dream_runs": adjusted_dream_runs,
@@ -1034,6 +1074,17 @@ pub fn correct(db: &mut Connection, actor: &str, req: Correct) -> Result<Value> 
                 .insert(tx, actor, &now)
             })
             .transpose()?;
+        if let Some(entry) = &new {
+            crate::entities::attach(
+                tx,
+                actor,
+                entry["id"].as_str().unwrap(),
+                &req.mentions,
+                &req.entity_ids,
+            )?;
+        } else if !req.mentions.is_empty() || !req.entity_ids.is_empty() {
+            return Err(Error::Invalid);
+        }
         let old_kind = temporal_kind(start.as_deref(), old_occurred_nanos.is_some());
         let state = status(
             withdrawn,
@@ -1077,6 +1128,17 @@ pub fn lookup(db: &Connection, lookup: Lookup) -> Result<Value> {
     // 正本の読み出しと Wiki の版検査の間に他の接続の訂正を挟まない。
     let tx = db.unchecked_transaction()?;
     let when = timestamp(at.unwrap_or_else(Utc::now));
+    let entities = crate::entities::candidates(&tx, &key, exact)?;
+    // 旧スラッグや別名を保存しているクライアントには従来の記録群を返す。
+    // 同名の対象は候補として返し、UUID で明示的に選べるようにする。
+    let legacy_key = exact && !entities.is_empty() && tx.prepare(
+        "SELECT 1 FROM memories WHERE topic=?1 UNION ALL SELECT 1 FROM aliases WHERE alias=?1"
+    )?.exists([&key])?;
+    let matched = if exact && (legacy_key || entities.len() > 1) {
+        Vec::new()
+    } else {
+        entities.iter().map(|e| &e["id"]).collect()
+    };
     let mut needle = key.clone();
     let predicate = if exact {
         if let Ok(id) = Uuid::parse_str(&key) {
@@ -1097,17 +1159,31 @@ pub fn lookup(db: &Connection, lookup: Lookup) -> Result<Value> {
         "rowid IN (SELECT rowid FROM fulltext WHERE fulltext MATCH ?1)
          OR instr(topic,?2) OR topic IN (SELECT topic FROM aliases WHERE instr(alias,?2))"
     };
+    let mention_match = if exact {
+        ""
+    } else {
+        " OR id IN (SELECT memory_id FROM mentions WHERE instr(normalized,?2))"
+    };
     let sql = format!(
         "SELECT id,topic,fact,valid_from,valid_until,recorded_at,recorded_by,version,
                 withdrawn,previous_id,revisions FROM memories
-         WHERE ({predicate}) AND (?3 OR (
+         WHERE ({predicate}{mention_match}
+            OR id IN (SELECT m.memory_id FROM current_mentions m JOIN entity_roots r ON r.id=m.entity_id
+               WHERE r.root IN (SELECT value FROM json_each(?6)))) AND (?3 OR (
             NOT withdrawn AND (valid_from <= ?4 OR (valid_from IS NULL AND
                 (?5 IS NULL OR json_extract(fact,'$.occurred_at')=?5)))
             AND (valid_until IS NULL OR ?4 < valid_until)))
          ORDER BY recorded_at, rowid"
     );
     let mut stmt = tx.prepare(&sql)?;
-    let rows = stmt.query(params![needle, key, history, when, at.map(fact_time)])?;
+    let rows = stmt.query(params![
+        needle,
+        key,
+        history,
+        when,
+        at.map(fact_time),
+        serde_json::to_string(&matched)?
+    ])?;
     let mut records = read_records(&tx, rows, &when, history)?;
     if at.is_some() {
         for record in &mut records {
@@ -1118,11 +1194,15 @@ pub fn lookup(db: &Connection, lookup: Lookup) -> Result<Value> {
             });
         }
     }
-    if history || at.is_some() {
-        return Ok(json!({"records":records}));
+    let mut result = json!({});
+    if !history && at.is_none() {
+        result["wiki"] = Value::Array(crate::wiki::lookup(&tx, &key, exact, &records, &when)?);
     }
-    let wiki = crate::wiki::lookup(&tx, &key, exact, &records, &when)?;
-    Ok(json!({"records":records,"wiki":wiki}))
+    if !entities.is_empty() {
+        result["entities"] = Value::Array(entities);
+    }
+    result["records"] = Value::Array(records);
+    Ok(result)
 }
 
 // 未確認の最新版が引用版より新しい間だけ、回答に必要な版情報を示す。
@@ -1170,14 +1250,19 @@ pub(crate) fn read_records(
             when,
         );
         let id: String = r.get(0)?;
+        let topic: String = r.get(1)?;
         let mut record = json!({
-            "id":id, "topic":r.get::<_,String>(1)?,
+            "id":id, "topic":(!topic.is_empty()).then_some(topic),
             "fact":fact,
             "valid_from":start,"valid_until":end,
             "recorded_at":r.get::<_,String>(5)?, "recorded_by":r.get::<_,String>(6)?,
             "version":r.get::<_,i64>(7)?, "status":status, "temporal_kind":kind,
             "previous_id":r.get::<_,Option<String>>(9)?
         });
+        let mentions = crate::entities::mentions(db, &id, history)?;
+        if !mentions.is_empty() {
+            record["mentions"] = Value::Array(mentions);
+        }
         if record["fact"]["source"]["document"].is_object() {
             let updates = pending_sources(db, Some(&id), None)?;
             if !updates.is_empty() {

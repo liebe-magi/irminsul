@@ -17,7 +17,7 @@ pub fn stats(db: &Connection) -> Result<Value, Error> {
     let tx = db.unchecked_transaction()?;
     let after = cursor(&tx)?;
     let (total, topics, withdrawn): (i64, i64, i64) = tx.query_row(
-        "SELECT count(*), count(DISTINCT topic), count(*) FILTER (WHERE withdrawn) FROM memories",
+        "SELECT count(*), count(DISTINCT nullif(topic,'')), count(*) FILTER (WHERE withdrawn) FROM memories",
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
@@ -71,7 +71,7 @@ pub fn changes(db: &Connection) -> Result<Value, Error> {
     let tx = db.unchecked_transaction()?;
     let after = cursor(&tx)?;
     let mut stmt = tx.prepare(
-        "SELECT c.seq, c.memory_id, c.version, m.topic
+        "SELECT c.seq, c.memory_id, c.version, nullif(m.topic,'')
          FROM dream_changes c JOIN memories m ON m.id=c.memory_id
          WHERE c.seq > ?1 ORDER BY c.seq LIMIT ?2",
     )?;
@@ -81,7 +81,7 @@ pub fn changes(db: &Connection) -> Result<Value, Error> {
     while let Some(row) = rows.next()? {
         through = row.get(0)?;
         changes.push(json!({"seq":through,"id":row.get::<_,String>(1)?,
-            "version":row.get::<_,i64>(2)?,"topic":row.get::<_,String>(3)?}));
+            "version":row.get::<_,i64>(2)?,"topic":row.get::<_,Option<String>>(3)?}));
     }
     Ok(json!({"after":after,"through":through,"changes":changes}))
 }

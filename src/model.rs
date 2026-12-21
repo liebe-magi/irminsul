@@ -50,13 +50,20 @@ pub struct Fact {
 pub struct Record {
     /// 同じ操作の再送時にだけ再利用する。
     pub request_id: Uuid,
-    /// 対象の一意なスラッグ。同名の別個体には別のスラッグを使う。
-    pub topic: String,
+    /// 従来の分類。省略しても登録・全文検索できる。aliases は topic がある場合のみ。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
     #[serde(default)]
     pub aliases: Vec<String>,
     pub fact: Fact,
     /// 継続する状態の有効開始。単発の出来事や開始不明の場合は省略する。
     pub valid_from: Option<DateTime<Utc>>,
+    /// 未確定の呼称。名前が一致しても自動で同定しない。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
+    /// 確認済みの対象 UUID。mentions とは独立した紐付け。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entity_ids: Vec<Uuid>,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -84,6 +91,12 @@ pub struct Correct {
     /// 変更の根拠。出来事そのものの理由とは区別する。
     pub reason: String,
     pub revision: Revision,
+    /// 未確定の呼称。名前が一致しても自動で同定しない。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
+    /// 確認済みの対象 UUID。mentions とは独立した紐付け。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entity_ids: Vec<Uuid>,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -100,7 +113,7 @@ pub struct Search {
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Get {
-    /// 記録UUID、対象スラッグ、または別名。別名が曖昧なら全候補を返す。
+    /// 記録 UUID、対象 UUID、対象名、従来のトピック、別名。対象が曖昧なら候補の UUID で再取得する。
     pub key: String,
     /// この時点で有効な状態と、この瞬間の出来事を調べる。
     pub at: Option<DateTime<Utc>>,

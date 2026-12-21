@@ -168,6 +168,52 @@ fn stdio_serves_the_local_skill_and_only_its_public_resource() {
 }
 
 #[test]
+fn served_skill_interval_example_applies_from_the_stated_instant() {
+    let dir = tempfile::tempdir().unwrap();
+    write_private(&dir.path().join("stdio.json"), r#"{"name":"local"}"#);
+    let mut client = Client::start(dir.path());
+    let read = client.request(
+        2,
+        "resources/read",
+        json!({"uri":"skill://irminsul/SKILL.md"}),
+    );
+    let example = read["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .split("```json")
+        .skip(1)
+        .map(|block| serde_json::from_str::<Value>(block.split_once("```").unwrap().0).unwrap())
+        .find(|args| args["fact"].is_object() && args["valid_from"].is_string())
+        .expect("missing memory_record example with top-level valid_from");
+    let start = example["valid_from"]
+        .as_str()
+        .unwrap()
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap();
+    let saved = client.request(
+        3,
+        "tools/call",
+        json!({"name":"memory_record","arguments":example}),
+    );
+    assert_eq!(saved["isError"], false, "{saved}");
+    assert_eq!(saved["structuredContent"]["temporal_kind"], "interval");
+    let id = &saved["structuredContent"]["id"];
+    let mut at = |seq, time: chrono::DateTime<chrono::Utc>| {
+        client.request(
+            seq,
+            "tools/call",
+            json!({"name":"memory_get","arguments":{"key":id,"at":time}}),
+        )["structuredContent"]["records"]
+            .take()
+    };
+    assert_eq!(at(4, start - chrono::Duration::seconds(1)), json!([]));
+    let records = at(5, start);
+    assert_eq!(records[0]["time_match"], "interval");
+    assert_eq!(records[0]["fact"]["text"], example["fact"]["text"]);
+    client.close();
+}
+
+#[test]
 fn served_skill_revision_examples_work_as_memory_correct_arguments() {
     let dir = tempfile::tempdir().unwrap();
     write_private(&dir.path().join("stdio.json"), r#"{"name":"local"}"#);
@@ -794,4 +840,39 @@ fn mcp_memory_correct_returns_distinct_lifecycle_errors() {
     );
 
     client.close();
+}
+
+#[test]
+fn unclassified_memory_is_immediately_searchable_from_another_client() {
+    let dir = tempfile::tempdir().unwrap();
+    write_private(&dir.path().join("stdio.json"), r#"{"name":"local"}"#);
+    let mut writer = Client::start(dir.path());
+    let mut reader = Client::start(dir.path());
+    let tools = writer.request(2, "tools/list", json!({}));
+    let schema = &tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "memory_record")
+        .unwrap()["inputSchema"];
+    assert!(
+        !schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("topic"))
+    );
+    assert!(schema["properties"]["entity_ids"].is_object());
+    let saved=writer.request(3,"tools/call",json!({"name":"memory_record","arguments":{"request_id":uuid::Uuid::new_v4(),"fact":{"text":"架空の機体を購入","source":{"kind":"statement","reference":"試験"}}}}));
+    let found = reader.request(
+        2,
+        "tools/call",
+        json!({"name":"memory_search","arguments":{"query":"架空の機体"}}),
+    );
+    let row = &found["structuredContent"]["records"][0];
+    assert!(row["id"].is_string());
+    assert_eq!(row["id"], saved["structuredContent"]["id"]);
+    assert!(row["topic"].is_null());
+    assert_eq!(found["structuredContent"]["wiki"], json!([]));
+    writer.close();
+    reader.close();
 }

@@ -391,6 +391,23 @@ fn verify(db: &Connection) -> Result<VerifyInfo, SetupError> {
             }
         }
     }
+    if version >= 6 {
+        db.prepare("SELECT id,name,normalized,version,merged_into FROM entities LIMIT 0")?;
+        db.prepare("SELECT id,name FROM entity_names LIMIT 0")?;
+        db.prepare("SELECT entity_id,version,operation,other_id,reason,actor,at FROM entity_events LIMIT 0")?;
+        db.prepare(
+            "SELECT id,memory_id,label,normalized,entity_id,version FROM current_mentions LIMIT 0",
+        )?;
+        if db
+            .prepare(
+                "SELECT 1 FROM entities WHERE id NOT IN (SELECT id FROM entity_roots)
+            UNION ALL SELECT 1 FROM mentions WHERE id NOT IN (SELECT id FROM current_mentions)",
+            )?
+            .exists([])?
+        {
+            return Err("broken entity reference".into());
+        }
+    }
     let result: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if result != "ok" || db.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err("database integrity check failed".into());

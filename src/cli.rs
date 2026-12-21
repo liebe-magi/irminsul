@@ -1,6 +1,6 @@
 use crate::{SetupError, local_actor, remote, skill, sources, workspace};
 use irminsul::{
-    dreaming,
+    dreaming, entities,
     model::{Get, Search},
     store::{self, Lookup},
     wiki,
@@ -34,6 +34,8 @@ irminsul [--dir <data-directory>] <command>    Default: working directory
   wiki-index                                    List topics and page freshness
   wiki-publish                                  Read one Wiki page as JSON from stdin
   wiki-unpublish <topic>                        Remove only the published page
+  entity-index                                 List entities and memories needing identification
+  entity-edit                                  Read a local entity edit as JSON from stdin
   topic-rename <old> <new>                      Rename topic and keep old slug as alias
   alias-remove <alias> <topic>                  Remove an alias from a topic
   changes --since-last-dream                    Up to 100 changes, no acknowledgement
@@ -69,6 +71,8 @@ pub fn is_command(arg: &str) -> bool {
             | "wiki-index"
             | "wiki-publish"
             | "wiki-unpublish"
+            | "entity-index"
+            | "entity-edit"
             | "topic-rename"
             | "alias-remove"
             | "changes"
@@ -185,7 +189,7 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
     };
     let writable = matches!(
         args,
-        ["record" | "correct" | "wiki-publish"]
+        ["record" | "correct" | "wiki-publish" | "entity-edit"]
             | ["wiki-unpublish" | "source-register", _]
             | [
                 "finish-dream" | "source-finish" | "topic-rename" | "alias-remove",
@@ -241,6 +245,12 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
         store::enable_wal(&db)?;
     }
     let value = match args {
+        ["entity-index"] => entities::index(&db)?,
+        ["entity-edit"] => entities::edit(
+            &mut db,
+            &local_actor(&dir)?,
+            serde_json::from_reader(io::stdin().lock())?,
+        )?,
         ["stats"] => dreaming::stats(&db)?,
         ["source-register", key] => sources::register(&mut db, &dir, key, &local_actor(&dir)?)?,
         ["source-index"] | ["source-index", "--verify"] => {

@@ -143,13 +143,13 @@ pub fn inspect(db: &Connection, id: &str) -> Result<Value, SetupError> {
         }))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut links = tx.prepare(
-        "SELECT DISTINCT document_version,memory_id,topic FROM document_links
+        "SELECT DISTINCT document_version,memory_id,nullif(topic,'') FROM document_links
          JOIN memories ON memories.id=memory_id WHERE document_id=?1 ORDER BY document_version,memory_id",
     )?;
     let links = links
         .query_map([id], |r| {
             Ok(json!({"document_version":r.get::<_,i64>(0)?,
-            "memory_id":r.get::<_,String>(1)?,"topic":r.get::<_,String>(2)?}))
+            "memory_id":r.get::<_,String>(1)?,"topic":r.get::<_,Option<String>>(2)?}))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!({"id":id,"storage":storage,"key":key,"versions":versions,"links":links}))

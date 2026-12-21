@@ -137,7 +137,7 @@ fn mark_pending_sources(db: &Connection, topic: &str, page: &mut Value) -> Resul
 pub fn index(db: &Connection) -> Result<Value> {
     let now = timestamp(Utc::now());
     let mut stmt = db.prepare(
-        "WITH topics AS (SELECT DISTINCT topic FROM memories)
+        "WITH topics AS (SELECT DISTINCT topic FROM memories WHERE topic<>'')
          SELECT t.topic, substr(p.markdown,1,instr(p.markdown||char(10),char(10))-1),
                 EXISTS (SELECT 1 FROM wiki_dependencies d
                         WHERE d.topic=t.topic AND (d.invalid OR d.expires_at<=?1)),

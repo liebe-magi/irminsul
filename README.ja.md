@@ -8,7 +8,7 @@
 
 Irminsul（世界樹）は、一人の利用者が複数の AI エージェント（Codex・Claude Code・Antigravity・T3 Code 等）と共有する長期記憶の正本です。Rust と SQLite で動作するローカルの **MCP サーバー** および **CLI** を提供します。
 
-> **現在のステータス**：v0.4.0（スキーマ 5）。ローカル環境での実運用に対応しています（リモート公開や会話ログの自動取り込みは未対応）。ライセンスは `MIT OR Apache-2.0` です。
+> **現在のステータス**：v0.4.0（スキーマ 6）。ローカル環境での実運用に対応しています（リモート公開や会話ログの自動取り込みは未対応）。ライセンスは `MIT OR Apache-2.0` です。
 
 ---
 
@@ -76,6 +76,8 @@ cd "$work/tree"
 ```
 
 ### 2. 記憶を 1 件記録して照会する
+
+`topic` は省略できます。未確定の呼称は `mentions`、確認済みの対象 UUID は `entity_ids` に配列で指定できます。従来のトピックと Wiki も引き続き使えます。旧版からは[バックアップと別ディレクトリへの復元](#バックアップ復元明示的な忘却)で移行してください。
 
 ```fish
 printf '%s\n' '{"request_id":"2ab15b12-510b-428f-bacb-36f0b70a4314","topic":"camera-a","fact":{"text":"カメラは白色","source":{"kind":"statement","reference":"試験会話1"}}}' | irminsul record
@@ -188,6 +190,7 @@ irminsul remote search 'カメラ'
 | `irminsul dream-lock [--ttl <s> \| --renew <token>]` / `dream-unlock` | Dreaming の任意協力ロックを取得・延長・解放する |
 | `irminsul source-register` / `source-index` / `source-read` / `source-finish` | `sources/` 配下の原資料を版管理し、確認完了を記録する |
 | `irminsul wiki-index` / `wiki-publish` / `wiki-unpublish` | 根拠付き Wiki ページの一覧表示・登録・取り下げを行う |
+| `irminsul entity-index` / `entity-edit` | 対象と未同定記録を一覧し、標準入力の JSON で[同定・改名・統合・解除](docs/runtime.md#対象の同定)を行う（ローカル専用） |
 | `irminsul topic-rename <old> <new>` / `alias-remove <alias> <topic>` | トピックの改名（旧スラッグは別名として保持）や別名の削除を行う |
 | `irminsul backup [--output <path>]` / `restore <backup> <dir> <name>` | DB のバックアップ取得と、新ディレクトリへの復元・スキーマ移行を行う |
 | `irminsul forget <id> [--chain] [--dry-run] [--reason <text> --yes]` | 本人の明示的な指示に基づき、記録を不可逆かつ整合的に物理削除する |

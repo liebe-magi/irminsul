@@ -136,6 +136,12 @@ fn remote_cli_records_searches_and_corrects_from_a_directory_without_a_db() {
     };
     let fact =
         |text| json!({"text":text,"source":{"kind":"statement","reference":"fictional test"}});
+    let raw =
+        json!({"request_id":Uuid::new_v4(),"mentions":["blue-device"],"fact":fact("workshop")});
+    let unclassified = success(run(&["record"], Some(&raw)));
+    let result = success(run(&["search", "blue-device"], None));
+    assert_eq!(result["records"][0]["id"], unclassified["id"]);
+    assert!(result["records"][0]["topic"].is_null());
     let request =
         json!({"request_id":Uuid::new_v4(),"topic":"test-camera","fact":fact("camera is silver")});
     let saved = success(run(&["record"], Some(&request)));

@@ -114,7 +114,7 @@ async fn run_store(
 #[tool_router]
 impl Akasha {
     #[tool(
-        description = "利用者の新しい事実・状態変化・判断理由・重要な一次観測を出典付きで記録する（明示依頼だけでなく会話中の自律蓄積にも使う。成功後に記録内容を短く報告する）。単発の発生・観測はfact.occurred_at、状態の開始はvalid_fromにRFC3339で指定する。再送時は同じrequest_idで同じ入力を送る。",
+        description = "利用者の新しい事実・状態変化・判断理由・重要な一次観測を出典付きで記録する（明示依頼だけでなく会話中の自律蓄積にも使う。成功後に記録内容を短く報告する）。topicは任意。呼称はmentions、確認済み対象UUIDはentity_ids。単発の発生・観測はfact.occurred_at、状態の開始はvalid_fromにRFC3339で指定する。再送時は同じrequest_idで同じ入力を送る。",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -142,7 +142,7 @@ impl Akasha {
     }
 
     #[tool(
-        description = "UUID・スラッグ・別名から原文と出典を取得する。通常は関連Wikiと未反映の記録も返す。pending_sourcesは新版未確認。history=trueで訂正経緯を確認する。",
+        description = "記録・対象のUUID、スラッグ、別名から原文と出典を取得する。通常は関連Wikiと未反映の記録も返す。pending_sourcesは新版未確認。history=trueで訂正経緯を確認する。",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -156,7 +156,7 @@ impl Akasha {
     }
 
     #[tool(
-        description = "読んだ版を指定して誤りの訂正、状況変化、撤回、誤撤回の復帰を反映する。version_conflict時は再取得して判断し、already_withdrawn・not_withdrawn・has_successor・forgotten_claim・missing_claim_salt時は再試行せず履歴やDB状態を確認する。",
+        description = "後続記録の対象は再指定する。読んだ版を指定して誤りの訂正、状況変化、撤回、誤撤回の復帰を反映する。version_conflict時は再取得して判断し、already_withdrawn・not_withdrawn・has_successor・forgotten_claim・missing_claim_salt時は再試行せず履歴やDB状態を確認する。",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

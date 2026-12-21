@@ -9,7 +9,7 @@ description: Irminsul のデータディレクトリで Dreaming を実行する
 
 ## 対象を絞る
 
-`irminsul changes --since-last-dream` で最大100件の変更と `after`、`through` を取得する。各行の版は変更時点のもの。トピックごとにまとめ、最新の状態を読み直す。
+`irminsul changes --since-last-dream` で最大100件の変更と `after`、`through` を取得する。各行の版は変更時点のもの。`topic` が空の記録は `irminsul inspect <記録ID>` で、従来の分類があればトピック単位で最新の状態を読み直す。
 
 `irminsul wiki-index` で影響先も確認する。差分が空でも、時刻の経過で `stale` になったページや移行直後の `missing` があり得る。依頼の範囲で `stale` を優先し、`partial` の未反映記録や `missing` のトピックを整理する。根拠と説明が一致するページは書き直さない。
 
@@ -105,7 +105,26 @@ description: Irminsul のデータディレクトリで Dreaming を実行する
 
 `revision` の直下に操作名を一つだけ置く。実際に状況が変わった場合は `revision.change` に `at` と `replacement`、撤回は `revision.retract` に `source` を渡す。推論は `kind: inference` とし、根拠の記録 ID を明示する。競合したら再取得し、解決不能なら保留する。
 
+## 対象を同定する（スキーマ 6）
+
+1. `irminsul entity-index` の `entities` と `pending_memory_ids` を見る。差分確認済みの旧記録も含む。`inspect <記録ID>` の `mentions` と原文・出典を照合する。未分類は正常な状態。全件に対象や Wiki を作る必要はない。
+2. 名前だけで決めず、別名や型番・時期で絞り、`inspect <対象UUID>` で確認する。根拠が弱ければ保留する。新規対象が必要なときだけ `create` する。
+3. 次の各行は `irminsul entity-edit` の標準入力に一件ずつ渡す例。言及があれば `assign` に言及 ID とその版を使う。言及がない記録には `link` に記録 ID とその版を使う。ID と版は実際に読み取ったものに差し替える。
+
+```text
+{"op":"create","name":"試験機 A","aliases":["北棟の試験機"]}
+{"op":"assign","mention_id":"<言及UUID>","version":1,"entity_id":"<対象UUID>"}
+{"op":"link","memory_id":"<記録UUID>","version":1,"entity_id":"<対象UUID>"}
+{"op":"rename","id":"<対象UUID>","version":1,"name":"試験機 A2"}
+{"op":"merge","id":"<統合元UUID>","version":2,"into":"<統合先UUID>","reason":"台帳で製造番号が一致"}
+{"op":"unmerge","id":"<統合元UUID>","version":3,"reason":"台帳の誤記を確認"}
+```
+
+誤同定は `assign` で付け直すか、`unassign` に言及 ID と版だけを渡す。統合と解除では元の紐付けを保持する。`version_conflict` や応答消失時は再取得して確認する。対象の編集では記録の版・差分位置は動かない。`correct` と `change` の後続にも必要な対象は `entity_ids`、未同定の呼称は `mentions` に再指定する。
+
 ## Wiki の反映
+
+現行 Wiki はトピック単位。未分類の記録だけでページを作れないため、ページ作成のために同じ事実を再登録しない。
 
 1. `irminsul inspect <topic>` を読み直し、`wiki/` の Markdown に現在の説明と根拠をまとめる。先頭の `# 見出し` が索引に載る。保留事項は原資料と照合し、両方の主張と未解決の理由を本文に示す。
 2. `irminsul wiki-publish` の標準入力に次の形式の JSON を1件渡す。`markdown` は作業ファイルの内容。`sources` には実際に反映した記録だけを1回ずつ列挙し、対象トピックの記録を最低1件含める。未解決なら両方を引用し、`questions` にも何が食い違うか書く。登録はページ全体の置換なので、既存の未解決事項を落とさず、競合上書きを防ぐため `expected_published_at`（未登録なら `""`、既存ページの更新なら直前に `inspect` で確認した `published_at`）を必ず指定する。
