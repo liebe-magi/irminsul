@@ -38,7 +38,7 @@ pub enum Error {
 }
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
-pub const SCHEMA: i64 = 8;
+pub const SCHEMA: i64 = 9;
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// DB ヘッダを書き換えずに接続オプション（待機時間と外部キー制約）だけを設定する。
@@ -100,6 +100,17 @@ pub fn migrate(db: &mut Connection) -> Result<()> {
     }
     if version < 8 {
         crate::articles::migrate(&tx)?;
+    }
+    if version < 9 {
+        tx.execute_batch(
+            "CREATE TABLE review_progress(
+            mode TEXT PRIMARY KEY CHECK(mode IN ('structure','reflection')),
+            position TEXT NOT NULL DEFAULT '', generation INTEGER NOT NULL DEFAULT 0
+        ) STRICT;
+        INSERT INTO review_progress(mode) VALUES('structure'),('reflection');
+        CREATE INDEX memory_duplicates ON memories(searchable) WHERE NOT withdrawn;
+        PRAGMA user_version = 9;",
+        )?;
     }
     tx.commit()?;
     enable_wal(db)?;
@@ -946,6 +957,12 @@ pub fn forget(
     for id in &removed_entities {
         tx.execute("DELETE FROM entities WHERE id=?1", [id])?;
     }
+
+    // 再開位置にも削除対象の ID が残らないよう、点検を新しい周回に切り替える。
+    tx.execute(
+        "UPDATE review_progress SET position='',generation=generation+1",
+        [],
+    )?;
 
     // 5. 対象記録に関わる receipts と、残存記録が 0 件になったトピックの別名を掃除する。
     let removed_receipts = tx.execute(

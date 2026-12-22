@@ -458,6 +458,20 @@ fn review(db: &Connection, books: &Library, now: &str) -> Result<BTreeMap<Uuid, 
     Ok(results)
 }
 
+// 新規ページの ID を省略して同じ下書きを再送しても、別のページにしない。
+fn same_draft(a: &Article, b: &Article) -> bool {
+    a.title == b.title
+        && a.links == b.links
+        && a.redirects == b.redirects
+        && a.sections.len() == b.sections.len()
+        && a.sections.iter().zip(&b.sections).all(|(s, t)| {
+            let mut copy = s.clone();
+            copy.id = t.id;
+            copy.version = t.version;
+            copy == *t
+        })
+}
+
 pub fn edit(db: &mut Connection, actor: &str, batch: Batch) -> Result<Value> {
     if batch.pages.is_empty() && batch.retire.is_empty() {
         return Err(Error::Invalid);
@@ -506,6 +520,9 @@ pub fn edit(db: &mut Connection, actor: &str, batch: Batch) -> Result<Value> {
         } else {
             if page.version != 0 {
                 return Err(Error::Conflict);
+            }
+            if books.values().any(|h| same_draft(&page, &h.stored.page)) {
+                return Err(Error::Duplicate);
             }
             reserve(&tx, page.id)?;
             None

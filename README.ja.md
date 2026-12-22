@@ -8,7 +8,7 @@
 
 Irminsul（世界樹）は、一人の利用者が複数の AI エージェント（Codex・Claude Code・Antigravity・T3 Code 等）と共有する長期記憶の正本です。Rust と SQLite で動作するローカルの **MCP サーバー** および **CLI** を提供します。
 
-> **現在のステータス**：v0.4.0（スキーマ 8）。ローカル環境での実運用に対応しています（リモート公開や会話ログの自動取り込みは未対応）。ライセンスは `MIT OR Apache-2.0` です。
+> **現在のステータス**：v0.4.0（スキーマ 9）。ローカル環境での実運用に対応しています（リモート公開や会話ログの自動取り込みは未対応）。ライセンスは `MIT OR Apache-2.0` です。
 
 ---
 
@@ -186,6 +186,8 @@ irminsul remote search 'カメラ'
 | `irminsul stats` / `check [--full]` | 件数・Wiki 鮮度・SQLite / FTS5 の整合性を確認する |
 | `irminsul inspect <key>` / `search <query>` | 記録・Wiki・履歴（`--history`）・時点（`--at <RFC3339>`）を照会する |
 | `irminsul record` / `correct` | MCP と同じ JSON 引数を標準入力から読み込み、記録・訂正する |
+| `irminsul dream-review structure` / `irminsul dream-review reflection` | 変更がないときも[構造点検と長期考察](docs/runtime.md#構造点検と長期考察)を個別に再開する |
+| `irminsul finish-review <mode> <token>` | 結果と保留理由を記録してから確認範囲を確定する |
 | `irminsul changes --since-last-dream` / `finish-dream <after> <through>` | 前回 Dreaming 以降の未整理変更を取得し、確認完了位置を進める |
 | `irminsul dream-lock [--ttl <s> \| --renew <token>]` / `dream-unlock` | Dreaming の任意協力ロックを取得・延長・解放する |
 | `irminsul source-register` / `source-index` / `source-read` / `source-finish` | `sources/` 配下の原資料を版管理し、確認完了を記録する |

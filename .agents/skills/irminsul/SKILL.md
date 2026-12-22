@@ -29,7 +29,7 @@ description: Irminsul（世界樹）で利用者の過去の出来事、所有�
 - `relations` の `from` → `to`、`kind`、期間、`sources` の記録 ID・版を確認する。逆引きでも向きは同じ。`hop` は探索した段数。経路があるだけで障害の波及を断定しない。`basis: inference` は理由付きの推論。`plans` は直接の計画として実績と区別する。
 - 未整理や根拠の失効で関係が返らないことがある。`records` も確認し、必要なら `relations_at` と同じ時点で根拠を取得する。版ずれや競合を見つけたら判断を保留する。
 
-### Wiki を辿る（スキーマ 8）
+### Wiki を辿る（スキーマ 8 以降）
 
 - 確認したページ・節の UUID を `memory_get` の `key` に渡す。移動した節は現在の所属ページで読める。`links`（関連先）、`backlinks`（リンク元）、`redirects`（移動先候補）から必要なページだけを辿る。移動先は `redirect_targets` の `title` を見て `id` を選ぶ。タイトルが `null` なら内容を推測しない。訪問済みの UUID は繰り返さない。リンク自体を事実の根拠にしない。
 - `partial` では有効な節と失効した節が混在し得る。`sections` の `stale` は使わず、`invalidated` と現行記録、`unreflected` を確認する。`historical` は過去の説明。根拠は `sources` の記録、`relations` の関係、`requires` の前提節の版まで照合し、未確認の資料や問いを残す。

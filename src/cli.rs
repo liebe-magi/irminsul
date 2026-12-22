@@ -42,6 +42,8 @@ irminsul [--dir <data-directory>] <command>    Default: working directory
   entity-edit                                  Read a local entity edit as JSON from stdin
   topic-rename <old> <new>                      Rename topic and keep old slug as alias
   alias-remove <alias> <topic>                  Remove an alias from a topic
+  dream-review <structure|reflection>           Inspect the next review batch without advancing
+  finish-review <structure|reflection> <token>  Acknowledge an unchanged review batch
   changes --since-last-dream                    Up to 100 changes, no acknowledgement
   finish-dream <after> <through>                Mark the reviewed range complete
   dream-lock [--ttl <seconds>]                  Acquire a cooperative Dreaming lock (1..604800s, default 1800s)
@@ -83,6 +85,8 @@ pub fn is_command(arg: &str) -> bool {
             | "entity-edit"
             | "topic-rename"
             | "alias-remove"
+            | "dream-review"
+            | "finish-review"
             | "changes"
             | "finish-dream"
             | "dream-lock"
@@ -211,7 +215,11 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
         ["record" | "correct" | "wiki-publish" | "wiki-edit" | "entity-edit" | "relation-edit"]
             | ["wiki-unpublish" | "source-register", _]
             | [
-                "finish-dream" | "source-finish" | "topic-rename" | "alias-remove",
+                "finish-dream"
+                    | "finish-review"
+                    | "source-finish"
+                    | "topic-rename"
+                    | "alias-remove",
                 _,
                 _
             ]
@@ -315,6 +323,11 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
         ["alias-remove", alias, topic] => {
             local_actor(&dir)?;
             store::remove_alias(&mut db, alias, topic)?
+        }
+        ["dream-review", mode] => dreaming::review(&mut db, mode, None)?,
+        ["finish-review", mode, token] => {
+            local_actor(&dir)?;
+            dreaming::review(&mut db, mode, Some(token))?
         }
         ["changes", "--since-last-dream"] => dreaming::changes(&db)?,
         ["finish-dream", after, through] => dreaming::finish(

@@ -423,6 +423,15 @@ fn verify(db: &Connection) -> Result<VerifyInfo, SetupError> {
     if version >= 8 {
         irminsul::articles::verify(db)?;
     }
+    if version >= 9
+        && db.query_row(
+            "SELECT count(*) FROM review_progress WHERE generation>=0 AND position IS NOT NULL",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? != 2
+    {
+        return Err(store::Error::Schema.into());
+    }
     let result: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if result != "ok" || db.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err("database integrity check failed".into());

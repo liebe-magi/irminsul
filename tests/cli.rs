@@ -2222,7 +2222,15 @@ fn relation_traversal_uses_one_instant_and_pins_assignments() {
         cli(&dir, &["relation-edit"], Some(&create(&a, &b, &[&ab]))).unwrap_err(),
         "duplicate_claim"
     );
-    send("relation-edit", inferred);
+    let inferred_id = send("relation-edit", inferred)["id"].clone();
+    let review = cli(&dir, &["dream-review", "reflection"], None).unwrap();
+    assert!(review["items"].as_array().unwrap().iter().any(|m| {
+        m["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == inferred_id && r["basis"] == "inference")
+    }));
     send("relation-edit", create(&c, &d, &[&cd]));
     send("relation-edit", create(&d, &a, &[&da]));
     let query = |time: &str| {
@@ -2742,4 +2750,224 @@ fn identify_groups_creates_and_assigns_atomically() {
     assert_eq!(after["pending_memory_ids"], json!([]));
     assert_eq!(edit(&batch).unwrap_err(), "version_conflict");
     assert_eq!(run(&["entity-index"]), after);
+}
+
+#[test]
+fn independent_reviews_hide_stale_material_and_reject_replayed_work() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let run = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let review = |mode: &str| run(&["dream-review", mode]);
+    assert!(review("structure")["token"].is_null());
+    assert!(cli(&dir, &["dream-review", "unknown"], None).is_err());
+    let save = |kind: &str| {
+        cli(
+            &dir,
+            &["record"],
+            Some(&json!({"request_id":Uuid::new_v4(),
+        "fact":{"text":"屋外用の仮説","source":{"kind":kind,"reference":"架空の候補"}}})),
+        )
+        .unwrap()["id"]
+            .clone()
+    };
+    let x = save("inference");
+    let y = save("observation");
+    run(&["finish-dream", "0", "2"]);
+    let draft = json!({"pages":[{"title":"野外の比較","version":0,"sections":[{"version":0,
+        "markdown":"推論の要約","questions":["雨天も可能か"],"sources":[{"id":x,"version":1}]}]}]});
+    cli(&dir, &["wiki-edit"], Some(&draft)).unwrap();
+    assert_eq!(
+        cli(&dir, &["wiki-edit"], Some(&draft)).unwrap_err(),
+        "duplicate_claim"
+    );
+    for _ in 0..2 {
+        cli(
+            &dir,
+            &["entity-edit"],
+            Some(&json!({"op":"create","name":"同名機"})),
+        )
+        .unwrap();
+    }
+    let batch = review("structure");
+    let items = batch["items"].as_array().unwrap();
+    assert_eq!(items.len(), 5);
+    assert_eq!(items[0]["same_name"], json!([items[1]["id"]]));
+    let orphan = items.iter().find(|r| r["id"] == y).unwrap();
+    assert_eq!(orphan["isolated"], true);
+    assert_eq!(orphan["same_text"], json!([x]));
+    assert_eq!(items[4]["isolated"], true);
+    assert_eq!(items[4]["questions"], json!(["雨天も可能か"]));
+    assert_eq!(items[4]["summary"], "推論の要約");
+    assert_eq!(items[4]["sources"][0]["kind"], "inference");
+    let reflect = review("reflection");
+    assert!(
+        reflect["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["id"] == x && v["fact"]["source"]["kind"] == "inference")
+    );
+    assert_eq!(run(&["stats"])["pending_changes"], 0);
+    let finish = |mode: &str, batch: &Value| {
+        cli(
+            &dir,
+            &["finish-review", mode, batch["token"].as_str().unwrap()],
+            None,
+        )
+    };
+    assert_eq!(
+        finish("structure", &reflect).unwrap_err(),
+        "version_conflict"
+    );
+    assert_eq!(finish("structure", &batch).unwrap()["complete"], true);
+    assert_eq!(finish("structure", &batch).unwrap_err(), "version_conflict");
+    assert_eq!(review("reflection"), reflect);
+    let next = review("structure");
+    cli(&dir,&["correct"],Some(&json!({"request_id":Uuid::new_v4(),"id":x,"version":1,
+        "reason":"確認","revision":{"retract":{"source":{"kind":"statement","reference":"試験"}}}}))).unwrap();
+    assert_eq!(finish("structure", &next).unwrap_err(), "version_conflict");
+    assert_eq!(
+        finish("reflection", &reflect).unwrap_err(),
+        "version_conflict"
+    );
+    for mode in ["structure", "reflection"] {
+        let after = review(mode);
+        for hidden in ["雨天も可能か", "野外の比較", "推論の要約"] {
+            assert!(!after.to_string().contains(hidden));
+        }
+        finish(mode, &after).unwrap();
+    }
+    assert_eq!(run(&["stats"])["pending_changes"], 1);
+    assert_eq!(run(&["stats"])["last_dream"], 2);
+}
+
+#[test]
+fn review_progress_survives_restore_and_forget_restarts_the_scan() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let run = |args: &[&str]| cli(&dir, args, None).unwrap();
+    for i in 0..27 {
+        cli(&dir,&["record"],Some(&json!({"request_id":Uuid::new_v4(),
+            "fact":{"text":format!("標本{i}"),"source":{"kind":"statement","reference":"架空台帳"}}}))).unwrap();
+    }
+    let first = run(&["dream-review", "reflection"]);
+    assert_eq!(first["items"].as_array().unwrap().len(), 25);
+    assert_eq!(first, run(&["dream-review", "reflection"]));
+    assert_eq!(
+        run(&[
+            "finish-review",
+            "reflection",
+            first["token"].as_str().unwrap()
+        ])["complete"],
+        false
+    );
+    let rest = run(&["dream-review", "reflection"]);
+    assert_eq!(rest["items"].as_array().unwrap().len(), 2);
+    assert_eq!(rest["after"], first["through"]);
+    assert_eq!(run(&["dream-review", "structure"])["after"], "");
+    let backup = run(&["backup"]);
+    cli(
+        root.path(),
+        &[
+            "restore",
+            backup["backup"].as_str().unwrap(),
+            "copy",
+            "reader",
+        ],
+        None,
+    )
+    .unwrap();
+    let copy = root.path().join("copy");
+    assert_eq!(
+        cli(&copy, &["dream-review", "reflection"], None).unwrap(),
+        rest
+    );
+    assert_eq!(
+        cli(
+            &copy,
+            &[
+                "finish-review",
+                "reflection",
+                rest["token"].as_str().unwrap()
+            ],
+            None
+        )
+        .unwrap()["complete"],
+        true
+    );
+    assert_eq!(
+        cli(&copy, &["dream-review", "reflection"], None).unwrap()["after"],
+        ""
+    );
+    let id = first["items"][24]["id"].as_str().unwrap();
+    run(&["forget", id, "--dry-run"]);
+    assert_eq!(rest, run(&["dream-review", "reflection"]));
+    run(&["forget", id, "--reason", "試験", "--yes"]);
+    let reset = run(&["dream-review", "reflection"]);
+    assert_eq!(reset["after"], "");
+    assert!(!reset.to_string().contains(id));
+    assert!(
+        cli(
+            &dir,
+            &[
+                "finish-review",
+                "reflection",
+                rest["token"].as_str().unwrap()
+            ],
+            None
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn restoring_schema_eight_adds_empty_reviews_and_preserves_daily_progress() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "old", "editor"], None).unwrap();
+    let old = root.path().join("old");
+    let record = cli(
+        &old,
+        &["record"],
+        Some(&json!({"request_id":Uuid::new_v4(),"fact":{
+        "text":"移行試験","source":{"kind":"observation","reference":"架空の資料"}}})),
+    )
+    .unwrap();
+    cli(&old, &["finish-dream", "0", "1"], None).unwrap();
+    rusqlite::Connection::open(old.join("irminsul.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "DROP TABLE review_progress; DROP INDEX memory_duplicates; PRAGMA user_version=8;",
+        )
+        .unwrap();
+    assert!(
+        cli(&old, &["dream-review", "structure"], None)
+            .unwrap_err()
+            .contains("backup and restore")
+    );
+    let backup = cli(&old, &["backup"], None).unwrap();
+    cli(
+        root.path(),
+        &[
+            "restore",
+            backup["backup"].as_str().unwrap(),
+            "copy",
+            "reader",
+        ],
+        None,
+    )
+    .unwrap();
+    let copy = root.path().join("copy");
+    assert_eq!(cli(&old, &["check"], None).unwrap()["schema"], 8);
+    assert_eq!(
+        cli(&copy, &["check", "--full"], None).unwrap()["schema"],
+        store::SCHEMA
+    );
+    assert_eq!(cli(&copy, &["stats"], None).unwrap()["last_dream"], 1);
+    for mode in ["structure", "reflection"] {
+        let review = cli(&copy, &["dream-review", mode], None).unwrap();
+        assert_eq!(review["after"], "");
+        assert_eq!(review["items"][0]["id"], record["id"]);
+    }
 }
