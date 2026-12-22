@@ -37,6 +37,7 @@ pub async fn run(args: &[&str]) -> Result<Value, SetupError> {
         [command @ ("search" | "inspect"), key, flags @ ..] => {
             MemoryRequest::from(cli::lookup_args(command, key, flags)?)
         }
+        ["inspect-many", keys @ ..] => MemoryRequest::GetMany(cli::many_args(keys)?),
         ["record"] => MemoryRequest::Record(serde_json::from_reader(io::stdin().lock())?),
         ["correct"] => MemoryRequest::Correct(serde_json::from_reader(io::stdin().lock())?),
         _ => return Err(cli::USAGE.into()),
@@ -99,6 +100,9 @@ pub async fn run(args: &[&str]) -> Result<Value, SetupError> {
         .map_err(|_| "invalid remote response")?;
     let expected = match input {
         MemoryRequest::Search(_) | MemoryRequest::Get(_) => data["records"].is_array(),
+        MemoryRequest::GetMany(_) => {
+            data["results"].is_array() && data["records"].is_object() && data["wiki"].is_object()
+        }
         MemoryRequest::Record(_) => data["id"].is_string(),
         MemoryRequest::Correct(_) => data["old"]["id"].is_string(),
     };

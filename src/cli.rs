@@ -1,7 +1,7 @@
 use crate::{SetupError, local_actor, remote, skill, sources, workspace};
 use irminsul::{
     dreaming, entities,
-    model::{Get, Search},
+    model::{Get, GetMany, Search},
     store::{self, Lookup},
     wiki,
 };
@@ -19,6 +19,7 @@ irminsul version                               Show server version, schema, and 
 irminsul skill show [irminsul | remote | dreaming]
 irminsul skill check <file> [irminsul | remote | dreaming]
 irminsul remote search <query> [--history | --at <RFC3339>]
+irminsul remote inspect-many <key>...          Resolve 1-16 current references
 irminsul remote inspect <key> [--history | [--at <RFC3339>] [--depth 1..3]]
 irminsul remote record | correct               Read arguments from stdin; uses IRMINSUL_REMOTE_URL
                                                and IRMINSUL_REMOTE_TOKEN_FILE for all remote commands
@@ -50,6 +51,7 @@ irminsul [--dir <data-directory>] <command>    Default: working directory
   dream-lock --renew <token> [--ttl <seconds>]  Extend an existing Dreaming lock
   dream-unlock <token> | --force [--allow-active]
                                                 Release the cooperative Dreaming lock
+  inspect-many <key>...                         Resolve 1-16 current references
   inspect <key> [--history | [--at <RFC3339>] [--depth 1..3]]
   search <query> [--history | --at <RFC3339>]
   record | correct                              Read one MCP arguments object from stdin
@@ -91,6 +93,7 @@ pub fn is_command(arg: &str) -> bool {
             | "finish-dream"
             | "dream-lock"
             | "dream-unlock"
+            | "inspect-many"
             | "inspect"
             | "search"
             | "record"
@@ -157,6 +160,15 @@ fn parse_forget<'a>(
         }
     }
     Ok((id, chain, dry_run, reason))
+}
+
+pub fn many_args(keys: &[&str]) -> Result<GetMany, SetupError> {
+    if !(1..=16).contains(&keys.len()) || keys.iter().any(|key| key.starts_with("--")) {
+        return Err(USAGE.into());
+    }
+    Ok(GetMany {
+        keys: keys.iter().map(|k| k.to_string()).collect(),
+    })
 }
 
 pub fn lookup_args(command: &str, key: &str, flags: &[&str]) -> Result<Lookup, SetupError> {
@@ -336,6 +348,7 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
             after.parse()?,
             through.parse()?,
         )?,
+        ["inspect-many", keys @ ..] => store::get_many(&db, many_args(keys)?)?,
         [command @ ("inspect" | "search"), key, flags @ ..] => {
             store::lookup(&db, lookup_args(command, key, flags)?)?
         }

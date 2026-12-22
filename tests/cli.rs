@@ -743,6 +743,10 @@ fn topic_rename_keeps_old_slug_as_alias_and_migrates_wiki_and_aliases() {
     // 新スラッグ・旧スラッグ（別名）・元の別名のいずれからも記録と Wiki が取れる。
     for key in ["camera-main", "camera-a", "前のカメラ"] {
         let got = cmd(&["inspect", key]);
+        assert_eq!(
+            got["reference"],
+            json!({"kind":"topic","state":"resolved","key":"camera-main"})
+        );
         assert_eq!(got["records"][0]["topic"], "camera-main");
         assert_eq!(got["wiki"][0]["topic"], "camera-main");
         assert_eq!(got["wiki"][0]["state"], "current");
@@ -1834,6 +1838,11 @@ fn entity_identification_is_reversible_and_independent_of_the_record() {
     assert_eq!(cmd(&["inspect", &a])["records"][0]["id"], id);
     let ambiguous = cmd(&["inspect", "test"]);
     assert_eq!(ambiguous["entities"].as_array().unwrap().len(), 2);
+    assert_eq!(ambiguous["reference"]["state"], "ambiguous");
+    assert_eq!(
+        cli(&dir, &["inspect", "test", "--depth", "2"], None).unwrap_err(),
+        "depth_requires_unique_entity"
+    );
     assert_eq!(ambiguous["records"], json!([]));
     edit(json!({"op":"rename","id":a,"version":1,"name":"試作甲"})).unwrap();
     assert_eq!(cmd(&["inspect", "試作甲"])["records"][0]["id"], id);
@@ -1850,6 +1859,8 @@ fn entity_identification_is_reversible_and_independent_of_the_record() {
     edit(json!({"op":"merge","id":b,"version":1,"into":a,"reason":"同一と仮定"})).unwrap();
     for key in [&a, &b] {
         let joined = cmd(&["inspect", key]);
+        assert_eq!(joined["reference"]["key"], *key);
+        assert_eq!(joined["reference"]["resolved_id"], a);
         assert_eq!(joined["records"].as_array().unwrap().len(), 2);
         assert_eq!(joined["records"][1]["mentions"][0]["entity_id"], b);
         assert_eq!(joined["records"][1]["mentions"][0]["resolved_id"], a);
@@ -1938,6 +1949,10 @@ fn many_to_many_links_survive_restore_and_forget_only_removes_exclusive_entities
     let dry = cmd(&["forget", id, "--dry-run"]);
     assert_eq!(dry["removed_entities"], json!([private]));
     let deleted = cmd(&["forget", id, "--reason", "試験", "--yes"]);
+    assert_eq!(
+        cmd(&["inspect", id])["reference"],
+        json!({"state":"not_found"})
+    );
     assert_eq!(deleted["removed_entities"], dry["removed_entities"]);
     assert_eq!(cmd(&["inspect", &shared])["records"][0]["id"], other["id"]);
     assert_eq!(cmd(&["search", "試験呼称"])["records"], json!([]));
@@ -2486,6 +2501,32 @@ fn wiki_cross_topic_sections_links_cycles_moves_and_atomic_conflicts() {
     toc["sections"] = json!([first]);
     beta["sections"].as_array_mut().unwrap().push(second);
     edit(json!([alpha, beta, toc])).unwrap();
+    assert_eq!(run(&["inspect", &a])["reference"]["state"], "redirect");
+    let batch = run(&["inspect-many", &a, &s, &u, &s]);
+    assert_eq!(batch["results"].as_array().unwrap().len(), 3);
+    assert!(batch["results"][0].get("next_key").is_none());
+    assert_eq!(batch["wiki"][&a]["redirects"], json!([b, c]));
+    assert_eq!(batch["results"][1]["reference"]["page_id"], c);
+    assert_eq!(batch["results"][1]["evidence_ids"], json!([x]));
+    assert_eq!(batch["results"][2]["evidence_ids"], json!([x]));
+    assert_eq!(batch["records"].as_object().unwrap().len(), 1);
+    let moved = run(&["inspect", &s]);
+    assert_eq!(
+        moved["reference"],
+        json!({"kind":"section","key":s,"state":"resolved","page_id":c})
+    );
+    assert_eq!(moved["evidence"][0]["id"], x);
+    let via_requirement = run(&["inspect", &u]);
+    assert_eq!(via_requirement["evidence"].as_array().unwrap().len(), 1);
+    assert_eq!(via_requirement["evidence"][0]["id"], x);
+    assert_eq!(
+        cli(&dir, &["inspect", &a, "--history"], None).unwrap_err(),
+        "wiki_requires_current_lookup"
+    );
+    assert_eq!(
+        cli(&dir, &["inspect", &s, "--at", "2025-02-01T00:00:00Z"], None).unwrap_err(),
+        "wiki_requires_current_lookup"
+    );
     assert_eq!(page(&a)["redirects"], json!([b, c]));
     let targets = json!([{"id":b,"title":"判断"},{"id":c,"title":"案内"}]);
     assert_eq!(page(&a)["redirect_targets"], targets);
@@ -2522,6 +2563,10 @@ fn wiki_cross_topic_sections_links_cycles_moves_and_atomic_conflicts() {
     let retract = json!({"request_id":Uuid::new_v4(),"id":x,"version":1,"reason":"試験",
         "revision":{"retract":{"source":{"kind":"statement","reference":"確認"}}}});
     cli(&dir, &["correct"], Some(&retract)).unwrap();
+    let stale = run(&["inspect", &u]);
+    assert_eq!(stale["reference"]["state"], "stale");
+    assert_eq!(stale["evidence"], json!([]));
+    assert_eq!(run(&["inspect", &b])["evidence"][0]["id"], y);
     assert_eq!(page(&c)["state"], "stale");
     assert_eq!(
         page(&a)["redirect_targets"],
@@ -2540,6 +2585,11 @@ fn wiki_cross_topic_sections_links_cycles_moves_and_atomic_conflicts() {
     assert_eq!(dry["affected_wiki"], erased["affected_wiki"]);
     assert_eq!(page(&b)["markdown"], "独立した解説");
     assert_eq!(page(&a)["redirects"], json!([b]));
+    let batch = run(&["inspect-many", &a, x.as_str().unwrap()]);
+    assert_eq!(batch["results"][0]["next_key"], b);
+    assert_eq!(batch["results"][1]["reference"]["state"], "not_found");
+    assert_eq!(batch["results"][2]["evidence_ids"], json!([y]));
+    assert!(!batch.to_string().contains("旧説明甲"));
     for id in [&a, &b, &c] {
         let h = run(&["wiki-history", id]).to_string();
         assert!(

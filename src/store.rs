@@ -11,6 +11,10 @@ use uuid::Uuid;
 pub enum Error {
     #[error("invalid_input")]
     Invalid,
+    #[error("depth_requires_unique_entity")]
+    DepthRequiresEntity,
+    #[error("wiki_requires_current_lookup")]
+    WikiRequiresCurrent,
     #[error("not_found")]
     Missing,
     #[error("version_conflict")]
@@ -1227,7 +1231,37 @@ fn fact_time(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
+// 古い記録の本文を置き換えず、同じ系列から現在読める ID だけを案内する。
+fn record_reference(db: &Connection, key: &str, when: &str, visible: bool) -> Result<Value> {
+    if visible {
+        return Ok(json!({"kind":"record","key":key,"state":"resolved"}));
+    }
+    let Some(chain) = db
+        .query_row("SELECT chain_id FROM memories WHERE id=?1", [key], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+    else {
+        // 忘却済みの ID と未知の ID を区別しない。
+        return Ok(json!({"state":"not_found"}));
+    };
+    let ids = db
+        .prepare_cached(
+            "SELECT id FROM memories WHERE chain_id=?1 AND NOT withdrawn
+            AND (valid_from IS NULL OR valid_from<=?2) AND (valid_until IS NULL OR ?2<valid_until)
+            ORDER BY recorded_at,rowid",
+        )?
+        .query_map(params![chain, when], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(json!({"kind":"record","key":key,"state":"inactive","current_ids":ids}))
+}
+
 pub fn lookup(db: &Connection, lookup: Lookup) -> Result<Value> {
+    let tx = db.unchecked_transaction()?;
+    lookup_at(&tx, lookup, Utc::now())
+}
+
+fn lookup_at(tx: &Connection, lookup: Lookup, now: DateTime<Utc>) -> Result<Value> {
     let (key, at, exact, history, depth) = match lookup {
         Lookup::Search(req) => (normalize(&req.query), req.at, false, req.history, None),
         Lookup::Get(req) => (normalize(&req.key), req.at, true, req.history, req.depth),
@@ -1238,24 +1272,49 @@ pub fn lookup(db: &Connection, lookup: Lookup) -> Result<Value> {
     {
         return Err(Error::Invalid);
     }
-    // 正本の読み出しと Wiki の版検査の間に他の接続の訂正を挟まない。
-    let tx = db.unchecked_transaction()?;
-    let when = timestamp(at.unwrap_or_else(Utc::now));
-    let entities = crate::entities::candidates(&tx, &key, exact)?;
+    let when = timestamp(at.unwrap_or(now));
+    let uuid = if exact {
+        Uuid::parse_str(&key).ok()
+    } else {
+        None
+    };
+    let key = uuid.map(|id| id.to_string()).unwrap_or(key);
+    let entities = crate::entities::candidates(tx, &key, exact)?;
+    let topics = if exact && uuid.is_none() {
+        tx.prepare_cached(
+            "SELECT topic FROM memories WHERE topic=?1
+             UNION SELECT topic FROM aliases WHERE alias=?1 ORDER BY topic",
+        )?
+        .query_map([&key], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
     // 旧スラッグや別名を保存しているクライアントには従来の記録群を返す。
     // 同名の対象は候補として返し、UUID で明示的に選べるようにする。
-    let legacy_key = exact && !entities.is_empty() && tx.prepare(
-        "SELECT 1 FROM memories WHERE topic=?1 UNION ALL SELECT 1 FROM aliases WHERE alias=?1"
-    )?.exists([&key])?;
+    let legacy_key = !topics.is_empty();
     let matched = if exact && (legacy_key || entities.len() > 1) {
         Vec::new()
     } else {
         entities.iter().map(|e| &e["id"]).collect()
     };
+    if uuid.is_some()
+        && (history || at.is_some())
+        && tx
+            .prepare_cached(
+                "SELECT 1 FROM article_heads WHERE id=?1
+             UNION ALL SELECT 1 FROM article_keys WHERE kind='section' AND target=?1",
+            )?
+            .exists([&key])?
+    {
+        return Err(Error::WikiRequiresCurrent);
+    }
+    if depth.is_some() && matched.len() != 1 {
+        return Err(Error::DepthRequiresEntity);
+    }
     let mut needle = key.clone();
     let predicate = if exact {
-        if let Ok(id) = Uuid::parse_str(&key) {
-            needle = id.to_string();
+        if uuid.is_some() {
             if history {
                 "chain_id = (SELECT chain_id FROM memories WHERE id=?1)"
             } else {
@@ -1297,7 +1356,7 @@ pub fn lookup(db: &Connection, lookup: Lookup) -> Result<Value> {
         at.map(fact_time),
         serde_json::to_string(&matched)?
     ])?;
-    let mut records = read_records(&tx, rows, &when, history)?;
+    let mut records = read_records(tx, rows, &when, history)?;
     if at.is_some() {
         for record in &mut records {
             record["time_match"] = json!(if record["valid_from"].is_null() {
@@ -1309,22 +1368,145 @@ pub fn lookup(db: &Connection, lookup: Lookup) -> Result<Value> {
     }
     let mut result = json!({});
     if !history && at.is_none() {
-        result["wiki"] = Value::Array(crate::wiki::lookup(&tx, &key, exact, &records, &when)?);
+        result["wiki"] = Value::Array(crate::wiki::lookup(tx, &key, exact, &records, &when)?);
     }
     if exact
         && !history
         && let [Value::String(root)] = matched.as_slice()
     {
-        let (relations, plans) = crate::relations::explore(&tx, root, &when, depth.unwrap_or(1))?;
+        let (relations, plans) = crate::relations::explore(tx, root, &when, depth.unwrap_or(1))?;
         result["relations"] = Value::Array(relations);
         result["plans"] = Value::Array(plans);
         result["relations_at"] = json!(when);
+    }
+    if exact && !history && at.is_none() {
+        result["reference"] = if topics.len() + entities.len() > 1 {
+            json!({"state":"ambiguous","topics":topics})
+        } else if let Some(topic) = topics.first() {
+            json!({"kind":"topic","state":"resolved","key":topic})
+        } else if let Some(entity) = entities.first() {
+            // 統合の取り消し後も元の対象を追えるよう、入力された UUID は保持する。
+            let original = if uuid.is_some() {
+                json!(key)
+            } else {
+                entity["id"].clone()
+            };
+            json!({"kind":"entity","state":"resolved","key":original,"resolved_id":entity["id"]})
+        } else if let Some((reference, evidence)) =
+            crate::articles::recall(tx, &key, &result["wiki"], &when)?
+        {
+            result["evidence"] = Value::Array(evidence);
+            reference
+        } else {
+            record_reference(tx, &key, &when, !records.is_empty())?
+        };
     }
     if !entities.is_empty() {
         result["entities"] = Value::Array(entities);
     }
     result["records"] = Value::Array(records);
     Ok(result)
+}
+
+// 同一スナップショットでは ID ごとに現行版が一つだけある。
+fn collect_records(rows: Value, records: &mut serde_json::Map<String, Value>) -> Result<Value> {
+    let Value::Array(rows) = rows else {
+        return Err(Error::Schema);
+    };
+    let mut ids = Vec::new();
+    for row in rows {
+        let id = row["id"].as_str().ok_or(Error::Schema)?.to_owned();
+        records.entry(id.clone()).or_insert(row);
+        ids.push(id);
+    }
+    Ok(json!(ids))
+}
+
+fn successor(item: &Value) -> Option<&str> {
+    let reference = &item["reference"];
+    let ids = match reference["state"].as_str()? {
+        "inactive" => &reference["current_ids"],
+        "redirect" => &item["wiki"]
+            .as_array()?
+            .iter()
+            .find(|page| page["id"] == reference["page_id"])?["redirects"],
+        _ => return None,
+    };
+    let [id] = ids.as_array()?.as_slice() else {
+        return None;
+    };
+    id.as_str()
+}
+
+pub fn get_many(db: &Connection, req: GetMany) -> Result<Value> {
+    const MAX_RESULTS: usize = 64;
+    if !(1..=16).contains(&req.keys.len()) {
+        return Err(Error::Invalid);
+    }
+    let mut keys = Vec::new();
+    for raw in req.keys {
+        let key = normalize(&raw);
+        check(&key)?;
+        let key = Uuid::parse_str(&key)
+            .map(|id| id.to_string())
+            .unwrap_or(key);
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    let tx = db.unchecked_transaction()?;
+    let now = Utc::now();
+    let mut records = serde_json::Map::new();
+    let mut wiki = serde_json::Map::new();
+    let mut results = Vec::new();
+    // 入力を先に確保し、長い転送経路でも後続の入力を取りこぼさない。
+    while let Some(key) = keys.get(results.len()).cloned() {
+        let mut item = lookup_at(
+            &tx,
+            Lookup::Get(Get {
+                key: key.clone(),
+                at: None,
+                history: false,
+                depth: None,
+            }),
+            now,
+        )?;
+        item["key"] = json!(key);
+        if let Some(next) = successor(&item).map(str::to_owned) {
+            if keys.contains(&next) {
+                item["next_key"] = json!(next);
+            } else if keys.len() < MAX_RESULTS {
+                item["next_key"] = json!(next);
+                keys.push(next);
+            } else {
+                item["follow_limit"] = json!(true);
+            }
+        }
+        let fields = item.as_object_mut().ok_or(Error::Schema)?;
+        let direct = fields.remove("records").ok_or(Error::Schema)?;
+        let evidence = fields.remove("evidence").unwrap_or_else(|| json!([]));
+        let Some(Value::Array(pages)) = fields.remove("wiki") else {
+            return Err(Error::Schema);
+        };
+        let mut page_ids = Vec::new();
+        for mut page in pages {
+            let id = page["id"].as_str().ok_or(Error::Schema)?.to_owned();
+            if !wiki.contains_key(&id) {
+                let extra = page
+                    .as_object_mut()
+                    .and_then(|p| p.remove("unreflected"))
+                    .ok_or(Error::Schema)?;
+                page["unreflected_ids"] = collect_records(extra, &mut records)?;
+                wiki.insert(id.clone(), page);
+            }
+            page_ids.push(id);
+        }
+        item["wiki_ids"] = json!(page_ids);
+        item["record_ids"] = collect_records(direct, &mut records)?;
+        item["evidence_ids"] = collect_records(evidence, &mut records)?;
+        results.push(item);
+    }
+    Ok(json!({"as_of":timestamp(now),"results":results,"records":records,"wiki":wiki}))
 }
 
 // 未確認の最新版が引用版より新しい間だけ、回答に必要な版情報を示す。

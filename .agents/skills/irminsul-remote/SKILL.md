@@ -24,6 +24,15 @@ irminsul remote inspect camera-a --history
 
 - 関係は `irminsul remote inspect '対象UUID' --at '2025-06-01T12:30:00+09:00' --depth 2` で両方向に辿る（既定1段、最大3段、履歴と併用不可）。`relations` の `from` → `to`、`kind` と `sources` の記録 ID・版を確認する。`basis: inference` は理由付きの推論、`plans` は直接の計画。経路だけで障害の波及を断定しない。未整理・失効の可能性があるため原記録も確認する。
 
+### 保存した参照先を開く
+
+- 質問に必要な既知のキーが複数あれば、例えば `irminsul remote inspect-many camera-a trip-kit` を使う。1〜16件の通常取得に限り、索引全体は送らない。未対応なら単件取得する。
+- 一括取得では `results` の `key` と `reference` を確認し、`next_key` は同じ結果一覧で引く。`record_ids`（直接一致）と `evidence_ids`（根拠）は `records`、`wiki_ids` は `wiki` を ID で引く。ページの `unreflected_ids` も `records` で確認する。取得済みの後続は取り直さず、分割先や同名候補、`follow_limit` で未取得の先だけ必要に応じて追加照会する。
+- 参照条件と一緒に、現在の状態には対象 UUID、比較や手順にはページ UUID、特定の説明には節 UUID、当時の根拠には記録 UUID を残す。Paimon は任意。従来のトピックも使える。既知の ID は `irminsul remote inspect` で通常取得する。
+- `reference.kind` と `state` を確認する。`resolved` は参照成功であり、根拠の有効性は別に確認する。`ambiguous` は `entities` と `reference.topics` の候補を混ぜない。統合された対象は元の UUID を残す。`inactive` の記録は未取得の `reference.current_ids` を取得して出典と時点を確かめる。元の ID を現行記録と読み替えない。
+- ページ・節は `reference.page_id` が現在の所属先。`redirect` は移動先を選ぶ。`stale` は古い説明を採用しない。`evidence` にある原記録を ID と版で照合し、同じ根拠を重複して数えない。未反映記録と問いも確認する。ページ・節に時点や履歴を指定せず、対象や原記録で調べる。探索段数は一意な対象だけに指定する。
+- `not_found` だけで削除と断定しない。接続失敗なら未確認と伝える。旧サーバーで `reference` がなければ、既知の対象・トピックや引用 ID を個別に照合し、解決できない参照は保留する。
+
 ### Wiki を辿る（スキーマ 8 以降）
 
 - 確認したページ・節の UUID を `irminsul remote inspect` に渡す。移動した節は現在の所属ページで読める。`links`（関連先）、`backlinks`（リンク元）、`redirects`（移動先候補）から必要なページだけを辿る。移動先は `redirect_targets` の `title` を見て `id` を選ぶ。タイトルが `null` なら内容を推測しない。訪問済みの UUID は繰り返さない。リンク自体を事実の根拠にしない。

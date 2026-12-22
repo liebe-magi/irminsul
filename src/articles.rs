@@ -1061,3 +1061,74 @@ pub(crate) fn forget(
     }
     Ok(json!(affected))
 }
+
+// ページや節を直接開いたときだけ原記録を同じスナップショットで返す。
+// 節を指定した場合、同じページの別の節を独立の根拠として混ぜない。
+pub(crate) fn recall(
+    db: &Connection,
+    key: &str,
+    pages: &Value,
+    now: &str,
+) -> Result<Option<(Value, Vec<Value>)>> {
+    let Some((page_id, body)) = db
+        .query_row(
+            "SELECT id,body FROM article_heads JOIN article_editions USING(id,version)
+        WHERE id=?1 OR id IN (SELECT page_id FROM article_keys WHERE kind='section' AND target=?1)",
+            [key],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let page = pages
+        .as_array()
+        .and_then(|ps| ps.iter().find(|p| p["id"] == page_id))
+        .ok_or(Error::Schema)?;
+    let section = key != page_id;
+    let mut state = if page["state"] == "stale" {
+        "stale"
+    } else if page["redirects"].as_array().is_some_and(|a| !a.is_empty()) {
+        "redirect"
+    } else {
+        "resolved"
+    };
+    let stored: Stored = serde_json::from_str(&body)?;
+    let mut sources = BTreeSet::new();
+    for s in page["sections"].as_array().ok_or(Error::Schema)? {
+        if section && s["id"] != key {
+            continue;
+        }
+        if s["state"] == "stale" {
+            if section {
+                state = "stale";
+            }
+            continue;
+        }
+        let id = serde_json::from_value::<Uuid>(s["id"].clone())?;
+        sources.extend(
+            stored
+                .pins
+                .get(&id)
+                .ok_or(Error::Schema)?
+                .memories
+                .iter()
+                .copied(),
+        );
+    }
+    let mut stmt=db.prepare_cached("SELECT id,topic,fact,valid_from,valid_until,recorded_at,recorded_by,
+        version,withdrawn,previous_id FROM memories
+        WHERE (id,version) IN (SELECT json_extract(value,'$.id'),json_extract(value,'$.version') FROM json_each(?1))
+        AND NOT withdrawn AND (valid_from IS NULL OR valid_from<=?2) AND (valid_until IS NULL OR ?2<valid_until)
+        ORDER BY recorded_at,rowid")?;
+    let evidence = read_records(
+        db,
+        stmt.query(params![serde_json::to_string(&sources)?, now])?,
+        now,
+        false,
+    )?;
+    Ok(Some((
+        json!({"kind":if section{"section"}else{"page"},"state":state,"key":key,"page_id":page_id}),
+        evidence,
+    )))
+}

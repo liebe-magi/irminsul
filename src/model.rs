@@ -123,10 +123,18 @@ pub struct Get {
     /// 一意に決まる対象から同じ時点の関係を両方向に何段辿るか（1〜3、既定1）。履歴と併用不可。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub depth: Option<u8>,
-    /// 記録・対象・Wiki ページ・節の UUID、対象名、従来のトピック、別名。対象が曖昧なら候補の UUID で再取得する。
+    /// 記録・対象・Wiki ページ・節の UUID、対象名、従来のトピック、別名。対象が曖昧なら候補の UUID で再取得する。ページ・節は通常取得のみ。
     pub key: String,
     /// この時点で有効な状態と、この瞬間の出来事を調べる。
     pub at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub history: bool,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetMany {
+    /// 現在の状態を照合する既知のキー（memory_get と同じ形式、1〜16件）。
+    #[schemars(length(min = 1, max = 16))]
+    pub keys: Vec<String>,
 }

@@ -157,6 +157,39 @@ fn remote_cli_records_searches_and_corrects_from_a_directory_without_a_db() {
         "reason":"wrong color","revision":{"correct":{"replacement":fact("camera is black")}}});
     let corrected = success(run(&["correct"], Some(&correction)));
     assert_eq!(corrected["old"]["id"], saved["id"]);
+    let old = success(run(&["inspect", saved["id"].as_str().unwrap()], None));
+    assert_eq!(old["reference"]["state"], "inactive");
+    assert_eq!(
+        old["reference"]["current_ids"],
+        json!([corrected["new"]["id"]])
+    );
+    assert_eq!(old["records"], json!([]));
+    assert!(!old.to_string().contains("silver"));
+    let batch = success(run(
+        &[
+            "inspect-many",
+            saved["id"].as_str().unwrap(),
+            "test-camera",
+            "unknown",
+            " TEST-camera ",
+        ],
+        None,
+    ));
+    assert_eq!(batch["results"].as_array().unwrap().len(), 4);
+    let new_id = &corrected["new"]["id"];
+    assert_eq!(batch["results"][0]["next_key"], *new_id);
+    assert_eq!(batch["results"][0]["record_ids"], json!([]));
+    assert_eq!(batch["results"][1]["record_ids"], json!([new_id]));
+    assert_eq!(batch["results"][2]["reference"]["state"], "not_found");
+    assert_eq!(batch["results"][3]["key"], *new_id);
+    assert_eq!(batch["records"].as_object().unwrap().len(), 1);
+    assert_eq!(
+        batch["records"][new_id.as_str().unwrap()]["fact"]["text"],
+        "camera is black"
+    );
+    assert!(!batch.to_string().contains("silver"));
+    assert!(!run(&["inspect-many"], None).status.success());
+    assert!(!run(&["inspect-many", "   "], None).status.success());
     correction["request_id"] = json!(Uuid::new_v4());
     let conflict = run(&["correct"], Some(&correction));
     assert!(!conflict.status.success());
@@ -285,6 +318,37 @@ fn remote_inspect_traverses_the_same_graph_at_the_requested_time() {
     assert!(result.get("wiki").is_none());
     let current = run(&["search", "依存一覧"]);
     let page = &current["wiki"][0];
+    let key = page["sections"][0]["id"].as_str().unwrap();
+    let rejected = remote(
+        client.path(),
+        &server.url,
+        &path,
+        &["inspect", key, "--history"],
+        None,
+    );
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr)
+            .contains("400 Bad Request: wiki_requires_current_lookup")
+    );
+    let got = run(&["inspect", key]);
+    assert_eq!(got["reference"]["page_id"], page["id"]);
+    assert_eq!(got["evidence"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        got["evidence"][0]["fact"]["source"]["reference"],
+        "接続試験"
+    );
+    assert_eq!(
+        got,
+        success(
+            bin()
+                .arg("--dir")
+                .arg(&server.tree)
+                .args(["inspect", key])
+                .output()
+                .unwrap()
+        )
+    );
     assert_eq!(
         run(&["inspect", page["sections"][0]["id"].as_str().unwrap()])["wiki"][0],
         *page

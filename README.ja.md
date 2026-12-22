@@ -92,14 +92,17 @@ irminsul check
 
 ## クライアントから接続する（MCP）
 
-Irminsul の MCP サーバーは次の 4 つのツールを提供します。
+Irminsul の MCP サーバーは次の 5 つのツールを提供します。
 
 | MCP ツール | 役割 |
 |---|---|
 | `memory_record` | 事実・状態変化・判断理由・観測を出典付きで記録する（`request_id` で冪等） |
 | `memory_search` | 記録・トピック・別名・Wiki を検索する（`at` で時点指定、`history` で履歴照会） |
 | `memory_get` | UUID・スラッグ・別名から原文・出典・関連 Wiki・未反映記録を取得する |
+| `memory_get_many` | 既知のキー1〜16件を同時点で[一括取得](docs/runtime.md#既知の参照の一括取得)する。CLI は `inspect-many` または `remote inspect-many` |
 | `memory_correct` | 読んだ版を指定して訂正・状態終了・撤回・復帰を行う（楽観ロック） |
+
+現状を追うなら対象、比較や手順ならページ、特定の説明なら節の UUID を保存します。`memory_get` と `inspect` の通常取得は [`reference`](docs/runtime.md#保存した参照先からの想起) に参照先の状態を返します。ページ・節では `evidence` から原文と出典も確認できます。Paimon は任意です。
 
 ### stdio 接続（同一端末・T3 Code 等）
 
@@ -170,7 +173,7 @@ set -x IRMINSUL_REMOTE_TOKEN_FILE "$HOME/.config/irminsul/remote.token"
 irminsul remote search 'カメラ'
 ```
 
-トークンファイルにはトークンを1件だけ保存し、`chmod 600` で本人だけが読めるようにします。トピック・別名・記録 ID の取得には `remote inspect` を使います。`remote record` と `remote correct` はローカル CLI と同じ JSON を標準入力で受け付けます。[構成例と API の仕様](docs/runtime.md#mcp-を使わない別端末からの接続)を参照してください。
+トークンファイルにはトークンを1件だけ保存し、`chmod 600` で本人だけが読めるようにします。対象・記録・ページ・節の UUID、トピック、別名の取得には `remote inspect` を使います。`remote record` と `remote correct` はローカル CLI と同じ JSON を標準入力で受け付けます。[構成例と API の仕様](docs/runtime.md#mcp-を使わない別端末からの接続)を参照してください。
 
 ---
 
@@ -184,6 +187,7 @@ irminsul remote search 'カメラ'
 |---|---|
 | `irminsul init <dir> <name>` | ローカル stdio 用のデータディレクトリと作業指示・Dreaming Skill を初期化する |
 | `irminsul stats` / `check [--full]` | 件数・Wiki 鮮度・SQLite / FTS5 の整合性を確認する |
+| `irminsul inspect-many <key>...` | 既知のキー1〜16件を同時点で[一括取得](docs/runtime.md#既知の参照の一括取得)する |
 | `irminsul inspect <key>` / `search <query>` | 記録・Wiki・履歴（`--history`）・時点（`--at <RFC3339>`）を照会する |
 | `irminsul record` / `correct` | MCP と同じ JSON 引数を標準入力から読み込み、記録・訂正する |
 | `irminsul dream-review structure` / `irminsul dream-review reflection` | 変更がないときも[構造点検と長期考察](docs/runtime.md#構造点検と長期考察)を個別に再開する |

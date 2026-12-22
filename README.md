@@ -93,14 +93,17 @@ This creates a local workspace containing `irminsul.sqlite3`, working directorie
 
 ## Connecting Clients via MCP
 
-The MCP server exposes four tools:
+The MCP server provides five tools:
 
 | MCP Tool | Purpose |
 |---|---|
 | `memory_record` | Record a fact, state change, decision, or observation with source (idempotent via `request_id`) |
 | `memory_search` | Search records, topics, aliases, and Wiki pages (`at` for point-in-time, `history` for revision history) |
 | `memory_get` | Fetch exact records, sources, related Wiki, and unreflected records by UUID, topic slug, or alias |
+| `memory_get_many` | Resolve 1–16 known keys in one snapshot with shared records and Wiki pages. Use `inspect-many` or `remote inspect-many` from the CLI. |
 | `memory_correct` | Apply a correction, state end, retraction, or restoration against a specific version (optimistic lock) |
+
+Save an entity UUID to follow changes, a page UUID for a guide, or a section UUID for a specific explanation. Ordinary `memory_get` and `inspect` calls return the lookup status in `reference`. For a page or section, `evidence` includes the original records that still support it. If a record becomes inactive, follow `reference.current_ids` to check its successors. These lookups also work without Paimon.
 
 ### stdio transport (local machine, e.g. T3 Code)
 
@@ -165,7 +168,7 @@ export IRMINSUL_REMOTE_TOKEN_FILE="$HOME/.config/irminsul/remote.token"
 irminsul remote search 'camera'
 ```
 
-The token file contains one token and must be private (`chmod 600`). Use `remote inspect` for a topic, alias, or record ID. `remote record` and `remote correct` accept the same JSON as the local commands on stdin. See [server setup, TLS, and the API contract](docs/runtime.md#mcp-を使わない別端末からの接続) (Japanese).
+The token file contains one token and must be private (`chmod 600`). Use `remote inspect` for a topic, alias, or an entity, record, page, or section UUID. `remote record` and `remote correct` accept the same JSON as the local commands on stdin. See [server setup, TLS, and the API contract](docs/runtime.md#mcp-を使わない別端末からの接続) (Japanese).
 
 ---
 
@@ -179,6 +182,7 @@ Omit `--dir <data-directory>` to operate on the current working directory.
 |---|---|
 | `irminsul init <dir> <name>` | Initialize a local stdio workspace, `AGENTS.md`, and Dreaming Skill |
 | `irminsul stats` / `check [--full]` | Inspect counts, Wiki freshness, and SQLite / FTS5 integrity |
+| `irminsul inspect-many <key>...` | Resolve 1–16 known references in one snapshot with shared records and Wiki pages |
 | `irminsul inspect <key>` / `search <query>` | Query records, Wiki, history (`--history`), or point-in-time (`--at <RFC3339>`) |
 | `irminsul record` / `correct` | Read one MCP-format JSON payload from stdin and apply it |
 | `irminsul dream-review structure` / `irminsul dream-review reflection` | Inspect links, duplicates and open questions or revisit evidence across time. Each review resumes independently. |

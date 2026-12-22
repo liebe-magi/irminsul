@@ -27,6 +27,7 @@ pub const PATH: &str = "/api/v1/memory";
 pub enum MemoryRequest {
     Search(Search),
     Get(Get),
+    GetMany(GetMany),
     Record(Record),
     Correct(Correct),
 }
@@ -45,6 +46,7 @@ impl MemoryRequest {
         match self {
             Self::Search(req) => store::lookup(db, Lookup::Search(req)),
             Self::Get(req) => store::lookup(db, Lookup::Get(req)),
+            Self::GetMany(req) => store::get_many(db, req),
             Self::Record(req) => store::record(db, actor, req),
             Self::Correct(req) => store::correct(db, actor, req),
         }
@@ -79,7 +81,9 @@ async fn memory(
 
 fn status(error: &ExecutionError) -> StatusCode {
     match error {
-        ExecutionError::Store(Error::Invalid) => StatusCode::BAD_REQUEST,
+        ExecutionError::Store(
+            Error::Invalid | Error::WikiRequiresCurrent | Error::DepthRequiresEntity,
+        ) => StatusCode::BAD_REQUEST,
         ExecutionError::Store(Error::Missing) => StatusCode::NOT_FOUND,
         ExecutionError::Store(
             Error::Conflict

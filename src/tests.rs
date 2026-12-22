@@ -79,7 +79,7 @@ async fn two_mcp_clients_share_the_camera_timeline() {
     let url = start(vec![a, b], true).await;
     let a = connect(&url, tokens.0).await.unwrap();
     let b = connect(&url, tokens.1.clone()).await.unwrap();
-    assert_eq!(a.list_all_tools().await.unwrap().len(), 4);
+    assert_eq!(a.list_all_tools().await.unwrap().len(), 5);
     let purchase = record("ＡＢＣ-123を購入");
     let saved = call(&a, "memory_record", purchase.clone()).await;
     assert_eq!(saved["version"], 1);
@@ -1050,4 +1050,94 @@ fn missing_claim_salt_fails_closed_and_migrate_preserves_existing_salt() {
         meta_rows, 0,
         "failed forget must not issue a new claim_salt"
     );
+}
+
+#[test]
+fn get_many_enforces_key_bounds_deduplicates_successors_and_caps_follow_hops() {
+    let mut db = Connection::open_in_memory().unwrap();
+    store::migrate(&mut db).unwrap();
+
+    for bad in [
+        vec![],
+        vec![" \t ".to_owned()],
+        (0..17).map(|i| format!("k-{i}")).collect::<Vec<_>>(),
+    ] {
+        assert!(matches!(
+            store::get_many(&db, GetMany { keys: bad }),
+            Err(store::Error::Invalid)
+        ));
+    }
+
+    // 同一系列の旧版 r0 -> r1 -> r2 をまとめて渡しても後続 r2 は一度だけ自動取得する。
+    let r0 = save(&mut db, record("初代")).unwrap();
+    let c1 = store::correct(
+        &mut db,
+        "a",
+        serde_json::from_value(correction(&r0["id"])).unwrap(),
+    )
+    .unwrap();
+    let r1_id = c1["new"]["id"].clone();
+    let mut c2_req = correction(&r1_id);
+    c2_req["revision"]["correct"]["replacement"]["text"] = json!("三代目");
+    let c2 = store::correct(&mut db, "a", serde_json::from_value(c2_req).unwrap()).unwrap();
+    let r2_id = c2["new"]["id"].as_str().unwrap().to_owned();
+
+    let dedup = store::get_many(
+        &db,
+        GetMany {
+            keys: vec![
+                r0["id"].as_str().unwrap().to_owned(),
+                r1_id.as_str().unwrap().to_owned(),
+            ],
+        },
+    )
+    .unwrap();
+    let items = dedup["results"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["next_key"], r2_id);
+    assert_eq!(items[1]["next_key"], r2_id);
+    assert_eq!(items[2]["key"], r2_id);
+    assert_eq!(dedup["records"].as_object().unwrap().len(), 1);
+
+    // 65段の一意転送チェーンでは入力込み64件で打ち切り follow_limit: true を付ける。
+    let ids: Vec<Uuid> = (0..65).map(|_| Uuid::new_v4()).collect();
+    let mut pages = Vec::new();
+    for i in 0..64 {
+        pages.push(json!({
+            "id": ids[i],
+            "version": 0,
+            "title": format!("転送{i}"),
+            "redirects": [ids[i + 1]]
+        }));
+    }
+    pages.push(json!({
+        "id": ids[64],
+        "version": 0,
+        "title": "終着ページ",
+        "sections": [{
+            "version": 0,
+            "markdown": "終着の説明",
+            "sources": [{"id": r2_id, "version": 1}]
+        }]
+    }));
+    irminsul::articles::edit(
+        &mut db,
+        "local",
+        serde_json::from_value(json!({"pages": pages})).unwrap(),
+    )
+    .unwrap();
+
+    let capped = store::get_many(
+        &db,
+        GetMany {
+            keys: vec![ids[0].to_string()],
+        },
+    )
+    .unwrap();
+    let capped_items = capped["results"].as_array().unwrap();
+    assert_eq!(capped_items.len(), 64);
+    assert_eq!(capped_items[0]["next_key"], ids[1].to_string());
+    assert_eq!(capped_items[63]["key"], ids[63].to_string());
+    assert_eq!(capped_items[63]["follow_limit"], true);
+    assert!(capped_items[63].get("next_key").is_none());
 }

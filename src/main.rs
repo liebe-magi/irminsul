@@ -142,7 +142,7 @@ impl Akasha {
     }
 
     #[tool(
-        description = "記録・対象・Wikiページ・節のUUID、スラッグ、別名から原文と出典を取得する。対象が一意なら同時点の関係を両方向にdepth段返す。通常は関連Wikiの有効な節とリンク・被リンク、未反映記録も返す。pending_sourcesは新版未確認。history=trueで訂正経緯を確認する。",
+        description = "記録・対象・Wikiページ・節のUUID、スラッグ、別名から原文と出典を取得する。通常取得のreferenceで参照先を確認し、inactiveはcurrent_idsを再取得、ambiguousは候補を区別。ページ・節はevidenceで引用原文を確認（at・history不可）。depthは一意の対象のみ。通常は関連Wikiの有効な節とリンク・被リンク、未反映記録も返す。pending_sourcesは新版未確認。history=trueで訂正経緯を確認する。",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -153,6 +153,19 @@ impl Akasha {
     async fn memory_get(&self, Parameters(req): Parameters<Get>) -> CallToolResult {
         self.execute(move |db, _| store::lookup(db, Lookup::Get(req)))
             .await
+    }
+
+    #[tool(
+        description = "既知のキー1〜16件を同時点で取得。results の next_key は一意の後続。分割先や同名候補は選ばない。record_ids・evidence_ids・unreflected_ids は records、wiki_ids は wiki を ID で引く。時点・履歴指定は memory_get。",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn memory_get_many(&self, Parameters(req): Parameters<GetMany>) -> CallToolResult {
+        self.execute(move |db, _| store::get_many(db, req)).await
     }
 
     #[tool(

@@ -91,7 +91,7 @@ fn two_stdio_processes_require_config_and_share_committed_records() {
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     assert!(
         !tools
             .iter()
@@ -101,7 +101,7 @@ fn two_stdio_processes_require_config_and_share_committed_records() {
     for tool in &tools {
         let name = tool["name"].as_str().unwrap();
         let ann = &tool["annotations"];
-        let expected_read_only = matches!(name, "memory_get" | "memory_search");
+        let expected_read_only = matches!(name, "memory_get" | "memory_get_many" | "memory_search");
         assert_eq!(
             ann["readOnlyHint"], expected_read_only,
             "{name} readOnlyHint mismatch: {ann}"
@@ -914,6 +914,35 @@ fn mcp_reads_locally_published_relations_and_invalidates_them_on_correction() {
     let page = &result["structuredContent"]["wiki"][0];
     assert_eq!(page["sections"].as_array().unwrap().len(), 2);
     assert!(response["structuredContent"].get("wiki").is_none());
+    let fetched = client.request(
+        6,
+        "tools/call",
+        json!({"name":"memory_get","arguments":{"key":page["id"]}}),
+    );
+    assert_eq!(fetched["structuredContent"]["reference"]["kind"], "page");
+    assert_eq!(
+        fetched["structuredContent"]["evidence"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let batch = client.request(
+        7,
+        "tools/call",
+        json!({"name":"memory_get_many","arguments":{"keys":[page["id"],page["sections"][0]["id"]]}}),
+    );
+    let data = &batch["structuredContent"];
+    assert_eq!(
+        data["results"][0]["evidence_ids"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        data["results"][1]["evidence_ids"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(data["records"].as_object().unwrap().len(), 2);
+    assert_eq!(data["wiki"].as_object().unwrap().len(), 1);
     let citation = &edges[0]["sources"][0];
     let corrected = client.request(
         3,
@@ -936,6 +965,17 @@ fn mcp_reads_locally_published_relations_and_invalidates_them_on_correction() {
     assert_eq!(
         left["structuredContent"]["wiki"][0]["markdown"],
         "接続手順1"
+    );
+    assert_eq!(
+        left["structuredContent"]["evidence"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_ne!(
+        left["structuredContent"]["evidence"][0]["id"],
+        citation["id"]
     );
     assert!(!left.to_string().contains("接続手順2"));
     assert!(
