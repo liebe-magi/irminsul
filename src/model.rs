@@ -36,6 +36,7 @@ pub struct Source {
 #[serde(deny_unknown_fields)]
 pub struct Fact {
     /// 独立して訂正できる一つの主張。留保も残す。
+    #[schemars(length(min = 1))]
     pub text: String,
     pub experienced_by: Option<String>,
     pub source: Source,
@@ -96,6 +97,7 @@ pub struct Correct {
     pub id: Uuid,
     pub version: i64,
     /// 変更の根拠。出来事そのものの理由とは区別する。
+    #[schemars(length(min = 1))]
     pub reason: String,
     pub revision: Revision,
     /// 未確定の呼称。名前が一致しても自動で同定しない。
@@ -109,6 +111,7 @@ pub struct Correct {
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Search {
+    #[schemars(length(min = 1))]
     pub query: String,
     /// この時点で有効な状態と、この瞬間の出来事を調べる。
     pub at: Option<DateTime<Utc>>,
