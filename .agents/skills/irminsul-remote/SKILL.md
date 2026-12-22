@@ -22,9 +22,11 @@ irminsul remote inspect camera-a --history
 
 - `entities` は同名候補を含む。対象 UUID ごとに `inspect` し、呼称の一致だけで同一としない。記録の `mentions[].id` は言及 ID、`entity_id` は紐付いた対象、`resolved_id` は統合後の対象。
 
+- 関係は `irminsul remote inspect '対象UUID' --at '2025-06-01T12:30:00+09:00' --depth 2` で両方向に辿る（既定1段、最大3段、履歴と併用不可）。`relations` の `from` → `to`、`kind` と `sources` の記録 ID・版を確認する。`basis: inference` は理由付きの推論、`plans` は直接の計画。経路だけで障害の波及を断定しない。未整理・失効の可能性があるため原記録も確認する。
+
 ## 記録・訂正する
 
-スキーマ 6 では `topic` は任意で、`aliases` は分類がある場合だけ使う。未確定の呼称は `mentions`（文字列の配列）、確認済み対象は `entity_ids`（対象 UUID の配列）に指定する。両方省略可。`correct`・`change` の後続記録にも必要な場合はトップレベルに再指定する。
+スキーマ 6 以降は `topic` は任意で、`aliases` は分類がある場合だけ使う。未確定の呼称は `mentions`（文字列の配列）、確認済み対象は `entity_ids`（対象 UUID の配列）に指定する。両方省略可。`correct`・`change` の後続記録にも必要な場合はトップレベルに再指定する。
 
 保存を許された事実に限る。認証情報、保存を断られた内容、この世界樹の全接続元と共有できない情報は送らない。本人の申告、資料、観測、推論を区別し、根拠を添える。
 
@@ -61,6 +63,8 @@ irminsul remote inspect camera-a --history
   }
 }
 ```
+
+- 切替時刻だけを直す場合は `--history` で同じ系列の前後を確認する。最上位に後続の ID と版、`revision.retime` に訂正後の `at`、直前の記録の `previous_id` と `previous_version`、訂正の `source` を指定する。本文や対象は変わらない。
 
 - 応答が途切れたとき、同じ書き込みを確認する再送には同じ ID と同じ JSON を使う。新しい ID で送り直さない。
 - `version_conflict` は再照会して判断する。撤回は履歴に原文が残る。物理削除はこの接続から実行できない。

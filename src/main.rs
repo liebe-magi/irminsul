@@ -142,7 +142,7 @@ impl Akasha {
     }
 
     #[tool(
-        description = "記録・対象のUUID、スラッグ、別名から原文と出典を取得する。通常は関連Wikiと未反映の記録も返す。pending_sourcesは新版未確認。history=trueで訂正経緯を確認する。",
+        description = "記録・対象のUUID、スラッグ、別名から原文と出典を取得する。対象が一意なら同時点の関係を両方向にdepth段返す。通常は関連Wikiと未反映の記録も返す。pending_sourcesは新版未確認。history=trueで訂正経緯を確認する。",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -156,7 +156,7 @@ impl Akasha {
     }
 
     #[tool(
-        description = "後続記録の対象は再指定する。読んだ版を指定して誤りの訂正、状況変化、撤回、誤撤回の復帰を反映する。version_conflict時は再取得して判断し、already_withdrawn・not_withdrawn・has_successor・forgotten_claim・missing_claim_salt時は再試行せず履歴やDB状態を確認する。",
+        description = "後続記録の対象は再指定する。切替時刻の訂正は後続のIDと前後の版でretimeする。読んだ版を指定して誤りの訂正、状況変化、撤回、誤撤回の復帰を反映する。version_conflict時は再取得して判断し、already_withdrawn・not_withdrawn・has_successor・forgotten_claim・missing_claim_salt時は再試行せず履歴やDB状態を確認する。",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

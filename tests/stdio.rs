@@ -235,6 +235,7 @@ fn served_skill_revision_examples_work_as_memory_correct_arguments() {
         let (original, status) = match kind.as_str() {
             "change" => ("カメラを所有している", "ended"),
             "correct" => ("カメラの色は白", "withdrawn"),
+            "retime" => ("カメラを所有している", "current"),
             "retract" => ("カメラの購入日は2025年4月1日", "withdrawn"),
             "restore" => ("カメラの購入日は2025年4月1日", "current"),
             _ => panic!("unexpected revision: {revision}"),
@@ -251,6 +252,21 @@ fn served_skill_revision_examples_work_as_memory_correct_arguments() {
         assert_eq!(created["isError"], false, "{created}");
         uuid::Uuid::parse_str(args["id"].as_str().unwrap()).unwrap();
         args["id"] = created["structuredContent"]["id"].clone();
+        if kind == "retime" {
+            let changed = client.request(
+                seq + 1,
+                "tools/call",
+                json!({"name":"memory_correct","arguments":{
+                    "request_id":uuid::Uuid::new_v4(),"id":args["id"],"version":1,"reason":"売却",
+                    "revision":{"change":{"at":"2025-06-01T10:00:00+09:00","replacement":{
+                        "text":"売却済み","source":{"kind":"statement","reference":"試験会話1"}}}}
+                }}),
+            );
+            assert_eq!(changed["isError"], false, "{changed}");
+            args["revision"]["retime"]["previous_id"] = args["id"].clone();
+            args["id"] = changed["structuredContent"]["new"]["id"].clone();
+            seq += 1;
+        }
         if kind == "restore" {
             let retracted = client.request(
                 seq + 1,
@@ -274,14 +290,14 @@ fn served_skill_revision_examples_work_as_memory_correct_arguments() {
         assert_eq!(receipt["old"]["status"], status);
         assert_eq!(
             receipt["new"].is_null(),
-            matches!(kind.as_str(), "retract" | "restore")
+            matches!(kind.as_str(), "retract" | "restore" | "retime")
         );
         kinds.push(kind);
         seq += 2;
     }
     client.close();
     kinds.sort();
-    assert_eq!(kinds, ["change", "correct", "restore", "retract"]);
+    assert_eq!(kinds, ["change", "correct", "restore", "retime", "retract"]);
 }
 
 #[test]
@@ -875,4 +891,34 @@ fn unclassified_memory_is_immediately_searchable_from_another_client() {
     assert_eq!(found["structuredContent"]["wiki"], json!([]));
     writer.close();
     reader.close();
+}
+
+mod common;
+
+#[test]
+fn mcp_reads_locally_published_relations_and_invalidates_them_on_correction() {
+    let dir = tempfile::tempdir().unwrap();
+    write_private(&dir.path().join("stdio.json"), r#"{"name":"local"}"#);
+    let mut client = Client::start(dir.path());
+    common::publish_dependencies(dir.path());
+    let call = json!({"name":"memory_get","arguments":{"key":"storage","depth":2,"at":"2025-03-01T00:00:00Z"}});
+    let response = client.request(2, "tools/call", call.clone());
+    let edges = &response["structuredContent"]["relations"];
+    assert_eq!(edges[0]["to_name"], "storage");
+    assert_eq!(edges[1]["from_name"], "gallery");
+    let citation = &edges[0]["sources"][0];
+    let corrected = client.request(
+        3,
+        "tools/call",
+        json!({"name":"memory_correct","arguments":{
+        "request_id":uuid::Uuid::new_v4(),"id":citation["id"],"version":citation["version"],
+        "reason":"確認結果","revision":{"correct":{"replacement":{"text":"依存先が異なる",
+        "source":{"kind":"statement","reference":"再確認"}}}}}}),
+    );
+    assert_eq!(corrected["isError"], false);
+    assert_eq!(
+        client.request(4, "tools/call", call)["structuredContent"]["relations"],
+        json!([])
+    );
+    client.close();
 }

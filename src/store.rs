@@ -38,7 +38,7 @@ pub enum Error {
 }
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
-pub const SCHEMA: i64 = 6;
+pub const SCHEMA: i64 = 7;
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// DB ヘッダを書き換えずに接続オプション（待機時間と外部キー制約）だけを設定する。
@@ -94,6 +94,9 @@ pub fn migrate(db: &mut Connection) -> Result<()> {
     }
     if version < 6 {
         tx.execute_batch(include_str!("entities.sql"))?;
+    }
+    if version < 7 {
+        tx.execute_batch(include_str!("relations.sql"))?;
     }
     tx.commit()?;
     enable_wal(db)?;
@@ -734,6 +737,7 @@ pub fn forget(
 
     let target_ids: Vec<String> = targets.iter().map(|t| t.0.clone()).collect();
     let target_ids_json = serde_json::to_string(&target_ids)?;
+    let removed_relations = crate::relations::forget_targets(&tx, &target_ids_json)?;
     let removed_entities = crate::entities::forget_targets(&tx, &target_ids_json)?;
     let target_topics: std::collections::HashSet<String> =
         targets.iter().map(|t| t.1.clone()).collect();
@@ -779,6 +783,7 @@ pub fn forget(
             "warning": "物理削除は不可逆で復旧できません。実行前に irminsul backup でバックアップを取得し、--reason には忘却対象の本文や固有名詞を書かないでください。",
             "target_ids": target_ids,
             "removed_entities": removed_entities,
+            "removed_relations": removed_relations,
             "remaining_chain_records": remaining_chain_records,
             "unpublished_wiki_topics": unpublished_wiki,
             "affected_dream_runs": affected_seqs,
@@ -829,45 +834,51 @@ pub fn forget(
             .as_str()
             .and_then(|s| s.parse::<DateTime<Utc>>().ok())
             .map(fact_time);
-        let base_hash = claim_hash(
-            &salt,
-            topic,
-            searchable,
-            valid_from.as_deref(),
-            occurred.as_deref(),
-        );
-        tx.execute(
-            "INSERT OR IGNORE INTO forgotten_claims(claim_hash, forgotten_at) VALUES (?1,?2)",
-            params![base_hash, now],
+        // 時刻訂正前のリクエストも忘却後に再投入できないようにする。
+        let mut history = tx.prepare_cached(
+            "SELECT json_extract(value,'$.before') FROM memories,json_each(revisions)
+             WHERE memories.id=?1 AND json_extract(value,'$.kind')='retime'
+                 AND json_extract(value,'$.field')='valid_from'",
         )?;
-        if !topic.is_empty() {
-            let classified = claim_hash(
+        let mut starts = history
+            .query_map([mem_id], |r| r.get::<_, Option<String>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        starts.push(valid_from.clone());
+        let mut save_hash = tx.prepare_cached(
+            "INSERT OR IGNORE INTO forgotten_claims(claim_hash, forgotten_at) VALUES (?1,?2)",
+        )?;
+        for valid_from in starts {
+            let base_hash = claim_hash(
                 &salt,
-                "\0classified",
-                searchable,
-                valid_from.as_deref(),
-                occurred.as_deref(),
-            );
-            tx.execute(
-                "INSERT OR IGNORE INTO forgotten_claims(claim_hash, forgotten_at) VALUES (?1,?2)",
-                params![classified, now],
-            )?;
-        }
-        if let Some(doc_id) = fact["source"]["document"]["id"].as_str() {
-            let reference = fact["source"]["reference"].as_str().unwrap_or("");
-            let doc_hash = document_claim_hash(
-                &salt,
-                doc_id,
                 topic,
                 searchable,
-                reference,
                 valid_from.as_deref(),
                 occurred.as_deref(),
             );
-            tx.execute(
-                "INSERT OR IGNORE INTO forgotten_claims(claim_hash, forgotten_at) VALUES (?1,?2)",
-                params![doc_hash, now],
-            )?;
+            save_hash.execute(params![base_hash, now])?;
+            if !topic.is_empty() {
+                let classified = claim_hash(
+                    &salt,
+                    "\0classified",
+                    searchable,
+                    valid_from.as_deref(),
+                    occurred.as_deref(),
+                );
+                save_hash.execute(params![classified, now])?;
+            }
+            if let Some(doc_id) = fact["source"]["document"]["id"].as_str() {
+                let reference = fact["source"]["reference"].as_str().unwrap_or("");
+                let doc_hash = document_claim_hash(
+                    &salt,
+                    doc_id,
+                    topic,
+                    searchable,
+                    reference,
+                    valid_from.as_deref(),
+                    occurred.as_deref(),
+                );
+                save_hash.execute(params![doc_hash, now])?;
+            }
         }
     }
 
@@ -909,6 +920,9 @@ pub fn forget(
         "UPDATE memories SET previous_id=NULL WHERE id IN (SELECT value FROM json_each(?1))",
         [&target_ids_json],
     )?;
+    for id in &removed_relations {
+        tx.execute("DELETE FROM relation_versions WHERE id=?1", [id])?;
+    }
     tx.execute(
         "DELETE FROM memories WHERE id IN (SELECT value FROM json_each(?1))",
         [&target_ids_json],
@@ -922,6 +936,7 @@ pub fn forget(
     let removed_receipts = tx.execute(
         "DELETE FROM receipts
          WHERE json_extract(response,'$.id') IN (SELECT value FROM json_each(?1))
+            OR json_extract(response,'$.previous.id') IN (SELECT value FROM json_each(?1))
             OR json_extract(response,'$.old.id') IN (SELECT value FROM json_each(?1))
             OR json_extract(response,'$.new.id') IN (SELECT value FROM json_each(?1))",
         [&target_ids_json],
@@ -970,6 +985,7 @@ pub fn forget(
         "irreversible": true,
         "forgotten_ids": target_ids,
         "removed_entities": removed_entities,
+        "removed_relations": removed_relations,
         "remaining_chain_records": remaining_chain_records,
         "unpublished_wiki_topics": unpublished_wiki,
         "adjusted_dream_runs": adjusted_dream_runs,
@@ -1044,6 +1060,68 @@ pub fn correct(db: &mut Connection, actor: &str, req: Correct) -> Result<Value> 
                 new_start = Some(at);
                 ("change", &replacement.source, Some(replacement))
             }
+            Revision::Retime {
+                at,
+                previous_id,
+                previous_version,
+                source,
+            } => {
+                validate_source(tx, source)?;
+                let before = start.as_ref().ok_or(Error::Invalid)?;
+                let after = timestamp(*at);
+                if !req.mentions.is_empty()
+                    || !req.entity_ids.is_empty()
+                    || before == &after
+                    || end.as_ref().is_some_and(|e| &after >= e)
+                {
+                    return Err(Error::Invalid);
+                }
+                // 本文の訂正で previous_id が撤回済みの旧版を指す場合もある。
+                // 同じ系列で境界を共有する、撤回されていない二件だけを動かす。
+                let prev = previous_id.to_string();
+                let (pv, lower, upper, prev_fact) = tx.query_row(
+                    "SELECT version,valid_from,valid_until,fact FROM memories WHERE id=?1 AND chain_id=?2 AND NOT withdrawn",
+                    params![prev, chain], |r| Ok((
+                        r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?
+                    ))
+                ).optional()?.ok_or(Error::Missing)?;
+                if pv != *previous_version {
+                    return Err(Error::Conflict);
+                }
+                if upper.as_ref() != Some(before) || lower.as_ref().is_some_and(|s| s >= &after) {
+                    return Err(Error::Invalid);
+                }
+                check_not_forgotten(
+                    tx,
+                    &topic,
+                    &serde_json::from_str(&old_fact_json)?,
+                    Some(&after),
+                )?;
+                let audit = |field: &str| {
+                    json!({"kind":"retime","field":field,"before":before,"after":after,
+                    "reason":req.reason,"source":source,"by":actor,"at":now})
+                    .to_string()
+                };
+                tx.execute(
+                    "UPDATE memories SET version=version+1,valid_until=?1,
+                    revisions=json_insert(revisions,'$[#]',json(?2)) WHERE id=?3",
+                    params![after, audit("valid_until"), prev],
+                )?;
+                tx.execute(
+                    "UPDATE memories SET version=version+1,valid_from=?1,
+                    revisions=json_insert(revisions,'$[#]',json(?2)) WHERE id=?3",
+                    params![after, audit("valid_from"), id],
+                )?;
+                let occurred = fact_occurred_at_nanos(&serde_json::from_str(&prev_fact)?);
+                return Ok(
+                    json!({"old":{"id":id,"version":version+1,"valid_from":after,"valid_until":end,
+                    "temporal_kind":"interval","status":status(false,end.as_deref(),Some(&after),None,&now)},
+                    "previous":{"id":prev,"version":pv+1,"valid_until":after,
+                    "temporal_kind":temporal_kind(lower.as_deref(),occurred.is_some()),
+                    "status":status(false,Some(&after),lower.as_deref(),occurred.as_deref(),&now)},"new":null}),
+                );
+            }
             Revision::Retract { source } => ("retract", source, None),
             Revision::Restore { source } => ("restore", source, None),
         };
@@ -1117,12 +1195,14 @@ fn fact_time(time: DateTime<Utc>) -> String {
 }
 
 pub fn lookup(db: &Connection, lookup: Lookup) -> Result<Value> {
-    let (key, at, exact, history) = match lookup {
-        Lookup::Search(req) => (normalize(&req.query), req.at, false, req.history),
-        Lookup::Get(req) => (normalize(&req.key), req.at, true, req.history),
+    let (key, at, exact, history, depth) = match lookup {
+        Lookup::Search(req) => (normalize(&req.query), req.at, false, req.history, None),
+        Lookup::Get(req) => (normalize(&req.key), req.at, true, req.history, req.depth),
     };
     check(&key)?;
-    if history && at.is_some() {
+    if (history && (at.is_some() || depth.is_some()))
+        || depth.is_some_and(|d| !(1..=3).contains(&d))
+    {
         return Err(Error::Invalid);
     }
     // 正本の読み出しと Wiki の版検査の間に他の接続の訂正を挟まない。
@@ -1197,6 +1277,15 @@ pub fn lookup(db: &Connection, lookup: Lookup) -> Result<Value> {
     let mut result = json!({});
     if !history && at.is_none() {
         result["wiki"] = Value::Array(crate::wiki::lookup(&tx, &key, exact, &records, &when)?);
+    }
+    if exact
+        && !history
+        && let [Value::String(root)] = matched.as_slice()
+    {
+        let (relations, plans) = crate::relations::explore(&tx, root, &when, depth.unwrap_or(1))?;
+        result["relations"] = Value::Array(relations);
+        result["plans"] = Value::Array(plans);
+        result["relations_at"] = json!(when);
     }
     if !entities.is_empty() {
         result["entities"] = Value::Array(entities);

@@ -260,3 +260,37 @@ fn remote_cli_rejects_cleartext_remote_urls_and_unprotected_tokens() {
     assert!(stderr.contains("insecure permissions"));
     assert!(!stderr.contains(&token));
 }
+
+mod common;
+
+#[test]
+fn remote_inspect_traverses_the_same_graph_at_the_requested_time() {
+    let token = Uuid::new_v4().to_string();
+    let server = Server::start(&token, true);
+    common::publish_dependencies(&server.tree);
+    let client = tempfile::tempdir().unwrap();
+    let path = client.path().join("token");
+    private_file(&path, token.as_bytes());
+    let run = |args: &[&str]| success(remote(client.path(), &server.url, &path, args, None));
+    let result = run(&[
+        "inspect",
+        "gallery",
+        "--at",
+        "2025-01-01T00:00:00Z",
+        "--depth",
+        "2",
+    ]);
+    assert_eq!(result["relations"][1]["to_name"], "storage");
+    assert_eq!(result["relations"][1]["hop"], 2);
+    assert_eq!(
+        run(&[
+            "inspect",
+            "gallery",
+            "--at",
+            "2024-12-31T23:59:59Z",
+            "--depth",
+            "2"
+        ])["relations"],
+        json!([])
+    );
+}

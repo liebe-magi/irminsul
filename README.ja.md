@@ -8,7 +8,7 @@
 
 Irminsul（世界樹）は、一人の利用者が複数の AI エージェント（Codex・Claude Code・Antigravity・T3 Code 等）と共有する長期記憶の正本です。Rust と SQLite で動作するローカルの **MCP サーバー** および **CLI** を提供します。
 
-> **現在のステータス**：v0.4.0（スキーマ 6）。ローカル環境での実運用に対応しています（リモート公開や会話ログの自動取り込みは未対応）。ライセンスは `MIT OR Apache-2.0` です。
+> **現在のステータス**：v0.4.0（スキーマ 7）。ローカル環境での実運用に対応しています（リモート公開や会話ログの自動取り込みは未対応）。ライセンスは `MIT OR Apache-2.0` です。
 
 ---
 
@@ -190,6 +190,7 @@ irminsul remote search 'カメラ'
 | `irminsul dream-lock [--ttl <s> \| --renew <token>]` / `dream-unlock` | Dreaming の任意協力ロックを取得・延長・解放する |
 | `irminsul source-register` / `source-index` / `source-read` / `source-finish` | `sources/` 配下の原資料を版管理し、確認完了を記録する |
 | `irminsul wiki-index` / `wiki-publish` / `wiki-unpublish` | 根拠付き Wiki ページの一覧表示・登録・取り下げを行う |
+| `irminsul relation-index` / `relation-edit` | [根拠と期間付きの関係](docs/runtime.md#対象間の関係)をローカルで一覧・編集する。`inspect <対象UUID> --depth 2` や MCP の `memory_get` で両方向に辿れる |
 | `irminsul entity-index` / `entity-edit` | 対象と未同定記録を一覧し、標準入力の JSON で[同定・改名・統合・解除](docs/runtime.md#対象の同定)を行う（ローカル専用） |
 | `irminsul topic-rename <old> <new>` / `alias-remove <alias> <topic>` | トピックの改名（旧スラッグは別名として保持）や別名の削除を行う |
 | `irminsul backup [--output <path>]` / `restore <backup> <dir> <name>` | DB のバックアップ取得と、新ディレクトリへの復元・スキーマ移行を行う |

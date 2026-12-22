@@ -408,6 +408,18 @@ fn verify(db: &Connection) -> Result<VerifyInfo, SetupError> {
             return Err("broken entity reference".into());
         }
     }
+    if version >= 7 {
+        db.prepare("SELECT id,version,kind,basis,valid_from,valid_until,occurred_at,from_root,to_root,state FROM latest_relations LIMIT 0")?;
+        if db.prepare("SELECT 1 FROM relation_versions v
+            WHERE NOT EXISTS (SELECT 1 FROM resolved_relations r WHERE r.id=v.id AND r.version=v.version)
+            OR 2<>(SELECT count(DISTINCT a.entity_id) FROM relation_bindings b
+                JOIN assignments a ON a.mention_id=b.mention_id AND a.version=b.assignment_version
+                JOIN mentions m ON m.id=b.mention_id
+                JOIN relation_sources s ON s.id=b.id AND s.version=b.version AND s.memory_id=m.memory_id
+                WHERE b.id=v.id AND b.version=v.version AND a.entity_id IN (v.from_id,v.to_id))")?.exists([])? {
+            return Err("broken relation reference".into());
+        }
+    }
     let result: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if result != "ok" || db.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err("database integrity check failed".into());

@@ -2056,3 +2056,369 @@ fn exact_topic_lookup_survives_entity_name_collision_and_correction_reidentifies
     assert_eq!(history["records"][0]["mentions"][0]["entity_id"], aid);
     assert_eq!(history["records"][1]["mentions"][0]["entity_id"], bid);
 }
+
+#[test]
+fn relation_move_retime_and_withdrawal_respect_boundaries_and_versions() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "local"], None).unwrap();
+    let dir = root.path().join("tree");
+    let send = |cmd: &str, v: Value| cli(&dir, &[cmd], Some(&v)).unwrap();
+    let entity = |name: &str| send("entity-edit", json!({"op":"create","name":name}))["id"].clone();
+    let service = entity("写真");
+    let a = entity("北棟");
+    let b = entity("南棟");
+    let source = json!({"kind":"statement","reference":"架空の移設試験"});
+    let write = |text: &str, host: &Value| {
+        send("record",json!({"request_id":Uuid::new_v4(),
+        "entity_ids":[service,host],"valid_from":"2025-01-01T00:00:00Z","fact":{"text":text,"source":source}}))["id"].clone()
+    };
+    let old = write("北棟で稼働", &a);
+    let plan = write("南棟へ移す予定", &b);
+    let relation = |host: &Value, id: &Value, version: i64, basis: &str| {
+        json!({"from":service,"to":host,
+        "kind":"runs_on","basis":basis,"sources":[{"id":id,"version":version}]})
+    };
+    let create =
+        |r: Value| send("relation-edit", json!({"op":"create","relation":r}))["id"].clone();
+    let replace = |id: &Value, version: i64, r: Value| {
+        send(
+            "relation-edit",
+            json!({"op":"replace","id":id,"version":version,"relation":r}),
+        )
+    };
+    let original = create(relation(&a, &old, 1, "stated"));
+    create(relation(&b, &plan, 1, "planned"));
+    let at = |name: &str, time: &str| cli(&dir, &["inspect", name, "--at", time], None).unwrap();
+    let before = "2025-06-01T11:59:59.999999999Z";
+    let noon = "2025-06-01T12:00:00Z";
+    let half = "2025-06-01T12:30:00Z";
+    let one = "2025-06-01T13:00:00Z";
+    assert_eq!(at("写真", noon)["relations"].as_array().unwrap().len(), 1);
+    assert_eq!(at("写真", noon)["plans"][0]["to"], b);
+    assert_eq!(at("北棟", noon)["relations"][0]["from"], service);
+    let change = send(
+        "correct",
+        json!({"request_id":Uuid::new_v4(),"id":old,"version":1,"reason":"移設",
+        "entity_ids":[service,b],"revision":{"change":{"at":noon,"replacement":{"text":"南棟で稼働","source":source}}}}),
+    );
+    let new = &change["new"]["id"];
+    assert_eq!(at("写真", noon)["relations"], json!([]));
+    assert!(
+        at("写真", noon)["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == *new)
+    );
+    replace(&original, 1, relation(&a, &old, 2, "stated"));
+    let second = create(relation(&b, new, 1, "stated"));
+    assert_eq!(at("写真", before)["relations"][0]["to"], a);
+    assert_eq!(at("写真", noon)["relations"][0]["to"], b);
+    assert_eq!(at("北棟", noon)["relations"], json!([]));
+    let mut fix = json!({"request_id":Uuid::new_v4(),"id":new,"version":1,"reason":"切替ログを再確認",
+        "revision":{"retime":{"at":one,"previous_id":old,"previous_version":1,"source":source}}});
+    assert_eq!(
+        cli(&dir, &["correct"], Some(&fix)).unwrap_err(),
+        "version_conflict"
+    );
+    assert_eq!(at("写真", half)["relations"][0]["to"], b);
+    fix["revision"]["retime"]["previous_version"] = json!(2);
+    let result = send("correct", fix.clone());
+    assert_eq!(result["previous"]["version"], 3);
+    assert_eq!(result, send("correct", fix));
+    assert_eq!(at("写真", half)["relations"], json!([]));
+    assert_eq!(at("写真", before)["relations"], json!([]));
+    replace(&original, 2, relation(&a, &old, 3, "stated"));
+    replace(&second, 1, relation(&b, new, 2, "stated"));
+    assert_eq!(at("写真", half)["relations"][0]["to"], a);
+    assert_eq!(at("写真", one)["relations"][0]["to"], b);
+    let history = cli(&dir, &["inspect", new.as_str().unwrap(), "--history"], None).unwrap();
+    assert_eq!(
+        history["records"][1]["revisions"][0]["before"],
+        "2025-06-01T12:00:00.000000000Z"
+    );
+    assert!(history.get("relations").is_none());
+    send(
+        "correct",
+        json!({"request_id":Uuid::new_v4(),"id":new,"version":2,"reason":"誤認","revision":{"retract":{"source":source}}}),
+    );
+    assert_eq!(at("写真", one)["relations"], json!([]));
+    assert_eq!(at("写真", half)["relations"][0]["to"], a);
+    let snap = cli(&dir, &["backup"], None).unwrap();
+    cli(
+        root.path(),
+        &["restore", snap["backup"].as_str().unwrap(), "copy", "local"],
+        None,
+    )
+    .unwrap();
+    let copy = root.path().join("copy");
+    let cmd = |args: &[&str]| cli(&copy, args, None).unwrap();
+    assert_eq!(
+        cmd(&["inspect", "写真", "--at", half])["relations"][0]["id"],
+        original
+    );
+    let id = new.as_str().unwrap();
+    let dry = cmd(&["forget", id, "--dry-run"]);
+    assert_eq!(dry["removed_relations"], json!([second]));
+    assert_eq!(
+        cmd(&["forget", id, "--reason", "試験", "--yes"])["removed_relations"],
+        dry["removed_relations"]
+    );
+    assert!(
+        !cmd(&["relation-index", "--history"])
+            .to_string()
+            .contains(id)
+    );
+    assert_eq!(cmd(&["check", "--full"])["integrity"], "ok");
+    let replay = json!({"request_id":Uuid::new_v4(),"valid_from":noon,"fact":{"text":"南棟で稼働","source":source}});
+    assert_eq!(
+        cli(&copy, &["record"], Some(&replay)).unwrap_err(),
+        "forgotten_claim"
+    );
+}
+
+#[test]
+fn relation_traversal_uses_one_instant_and_pins_assignments() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "local"], None).unwrap();
+    let dir = root.path().join("tree");
+    let send = |cmd: &str, v: Value| cli(&dir, &[cmd], Some(&v)).unwrap();
+    let entity = |name: &str| send("entity-edit", json!({"op":"create","name":name}))["id"].clone();
+    let (a, b, c, d) = (entity("A"), entity("B"), entity("C"), entity("D"));
+    let instant = "2025-02-01T00:00:00.123Z";
+    let save = |from: &Value, to: &Value, start: Option<&str>, at: Option<&str>| {
+        send(
+            "record",
+            json!({"entity_ids":[from,to],
+        "request_id":Uuid::new_v4(),"valid_from":start,"fact":{"text":"架空の試験","occurred_at":at,
+        "source":{"kind":"statement","reference":"試験会話"}}}),
+        )["id"]
+            .clone()
+    };
+    let ab = save(&a, &b, Some("2025-01-01T00:00:00Z"), None);
+    let bc = save(&b, &c, None, Some(instant));
+    let cd = save(&c, &d, Some("2025-03-01T00:00:00Z"), None);
+    let da = save(&d, &a, None, None);
+    let create = |from: &Value, to: &Value, ids: &[&Value]| {
+        json!({"op":"create","relation":{"from":from,"to":to,"basis":"stated",
+        "kind":"depends_on","sources":ids.iter().map(|id|json!({"id":id,"version":1})).collect::<Vec<_>>()}})
+    };
+    let reject = |req: Value| {
+        assert_eq!(
+            cli(&dir, &["relation-edit"], Some(&req)).unwrap_err(),
+            "invalid_input"
+        )
+    };
+    reject(create(&a, &b, &[]));
+    reject(create(&a, &d, &[&ab]));
+    reject(create(&a, &b, &[&ab, &ab]));
+    reject(create(&b, &d, &[&bc, &cd]));
+    let mut inferred = create(&b, &c, &[&ab, &bc]);
+    inferred["relation"]["basis"] = json!("inference");
+    reject(inferred.clone());
+    inferred["relation"]["reason"] = json!("架空の接続試験による推論");
+    let edge = send("relation-edit", create(&a, &b, &[&ab]));
+    assert_eq!(
+        cli(&dir, &["relation-edit"], Some(&create(&a, &b, &[&ab]))).unwrap_err(),
+        "duplicate_claim"
+    );
+    send("relation-edit", inferred);
+    send("relation-edit", create(&c, &d, &[&cd]));
+    send("relation-edit", create(&d, &a, &[&da]));
+    let query = |time: &str| {
+        cli(&dir, &["inspect", "A", "--at", time, "--depth", "3"], None).unwrap()["relations"]
+            .clone()
+    };
+    let found = query("2025-02-01T09:00:00.123+09:00");
+    assert_eq!(found.as_array().unwrap().len(), 2);
+    assert_eq!(found[1]["hop"], 2);
+    assert_eq!(found[1]["basis"], "inference");
+    assert_eq!(found[1]["sources"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        query("2025-02-01T00:00:00.123000001Z")
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(query("2025-04-01T00:00:00Z").as_array().unwrap().len(), 1);
+    assert!(cli(&dir, &["inspect", "A", "--depth", "4"], None).is_err());
+    let index = || {
+        cli(&dir, &["relation-index"], None).unwrap()["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == edge["id"])
+            .unwrap()
+            .clone()
+    };
+    let mention = index()["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["entity_id"] == a)
+        .unwrap()
+        .clone();
+    send(
+        "entity-edit",
+        json!({"op":"unassign","mention_id":mention["id"],"version":mention["version"]}),
+    );
+    assert_eq!(query(instant), json!([]));
+    assert_eq!(index()["state"], "assignment_changed");
+    send(
+        "entity-edit",
+        json!({"op":"assign","mention_id":mention["id"],"version":2,"entity_id":a}),
+    );
+    assert_eq!(query(instant), json!([]));
+    send(
+        "relation-edit",
+        json!({"op":"replace","id":edge["id"],"version":1,"relation":create(&a,&b,&[&ab])["relation"]}),
+    );
+    let mut expected = found;
+    expected[0]["version"] = json!(2);
+    assert_eq!(query(instant), expected);
+    let mut retract = json!({"op":"retract","id":edge["id"],"version":1,"reason":"誤認"});
+    assert_eq!(
+        cli(&dir, &["relation-edit"], Some(&retract)).unwrap_err(),
+        "version_conflict"
+    );
+    retract["version"] = json!(2);
+    send("relation-edit", retract);
+    assert_eq!(query(instant), json!([]));
+    assert_eq!(index()["state"], "retracted");
+}
+
+#[test]
+fn schema_six_restore_keeps_entity_ids_and_does_not_infer_relations_from_cooccurrence() {
+    use irminsul::entities;
+    let root = tempfile::tempdir().unwrap();
+    let mut db = Connection::open(root.path().join("irminsul.sqlite3")).unwrap();
+    for sql in [
+        include_str!("../src/schema.sql"),
+        include_str!("../src/dreaming.sql"),
+        include_str!("../src/wiki.sql"),
+        include_str!("../src/sources.sql"),
+        include_str!("../src/forget.sql"),
+        include_str!("../src/entities.sql"),
+    ] {
+        db.execute_batch(sql).unwrap();
+    }
+    let ids = ["service", "server"].map(|name| {
+        entities::edit(
+            &mut db,
+            "local",
+            serde_json::from_value(json!({"op":"create","name":name})).unwrap(),
+        )
+        .unwrap()["id"]
+            .clone()
+    });
+    let mut input = record();
+    input["entity_ids"] = json!(ids);
+    let receipt = store::record(
+        &mut db,
+        "local",
+        serde_json::from_value(input.clone()).unwrap(),
+    )
+    .unwrap();
+    drop(db);
+    let backup = cli(root.path(), &["backup"], None).unwrap();
+    cli(
+        root.path(),
+        &[
+            "restore",
+            backup["backup"].as_str().unwrap(),
+            "copy",
+            "local",
+        ],
+        None,
+    )
+    .unwrap();
+    let copy = root.path().join("copy");
+    assert_eq!(cli(root.path(), &["check"], None).unwrap()["schema"], 6);
+    assert_eq!(
+        cli(&copy, &["check", "--full"], None).unwrap()["schema"],
+        store::SCHEMA
+    );
+    assert_eq!(cli(&copy, &["record"], Some(&input)).unwrap(), receipt);
+    for id in ids {
+        let found = cli(&copy, &["inspect", id.as_str().unwrap()], None).unwrap();
+        assert_eq!(found["records"][0]["id"], receipt["id"]);
+        assert_eq!(found["relations"], json!([]));
+    }
+}
+
+#[test]
+fn every_cited_endpoint_is_checked_and_forgetting_an_old_citation_removes_the_whole_relation() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "local"], None).unwrap();
+    let dir = root.path().join("tree");
+    let send = |cmd: &str, v: Value| cli(&dir, &[cmd], Some(&v)).unwrap();
+    let [a, b, c] = ["service", "server", "standby"]
+        .map(|name| send("entity-edit", json!({"op":"create","name":name}))["id"].clone());
+    let save = |to: &Value, text: &str| {
+        send("record",json!({"request_id":Uuid::new_v4(),"entity_ids":[a,to],
+        "valid_from":"2025-01-01T00:00:00Z","fact":{"text":text,"source":{"kind":"statement","reference":"架空の申告"}}}))["id"].clone()
+    };
+    let x = save(&b, "稼働先は一号機");
+    let y = save(&b, "一号機で稼働を再確認");
+    let z = save(&c, "稼働先は二号機との別の申告");
+    let relation = |to: &Value, ids: &[&Value]| {
+        json!({"from":a,"to":to,"kind":"runs_on","basis":"stated",
+        "sources":ids.iter().map(|id|json!({"id":id,"version":1})).collect::<Vec<_>>()})
+    };
+    let edge = send(
+        "relation-edit",
+        json!({"op":"create","relation":relation(&b,&[&x,&y])}),
+    );
+    send(
+        "relation-edit",
+        json!({"op":"create","relation":relation(&c,&[&z])}),
+    );
+    let cmd = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let live = || {
+        cmd(&["inspect", "service"])["relations"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(live().len(), 2);
+    send(
+        "entity-edit",
+        json!({"op":"merge","id":b,"version":1,"into":a,"reason":"統合試験"}),
+    );
+    assert_eq!(live().len(), 1);
+    send(
+        "entity-edit",
+        json!({"op":"unmerge","id":b,"version":2,"reason":"解除試験"}),
+    );
+    assert_eq!(live().len(), 2);
+    let second = cmd(&["inspect", y.as_str().unwrap()]);
+    let mention = second["records"][0]["mentions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["entity_id"] == b)
+        .unwrap();
+    send(
+        "entity-edit",
+        json!({"op":"unassign","mention_id":mention["id"],"version":1}),
+    );
+    assert_eq!(live().len(), 1);
+    assert_eq!(live()[0]["to"], c);
+    send(
+        "relation-edit",
+        json!({"op":"replace","id":edge["id"],"version":1,"relation":relation(&b,&[&x])}),
+    );
+    assert_eq!(live().len(), 2);
+    let deleted = cmd(&["forget", y.as_str().unwrap(), "--reason", "試験", "--yes"]);
+    assert_eq!(deleted["removed_relations"], json!([edge["id"]]));
+    assert_eq!(live().len(), 1);
+    assert_eq!(
+        cmd(&["relation-index", "--history"])["relations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(cmd(&["check", "--full"])["integrity"], "ok");
+}

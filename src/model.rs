@@ -76,6 +76,13 @@ pub enum Revision {
         at: DateTime<Utc>,
         replacement: Fact,
     },
+    /// change 後の記録を指定し、前後の有効期間の境界だけを一緒に訂正する。
+    Retime {
+        at: DateTime<Utc>,
+        previous_id: Uuid,
+        previous_version: i64,
+        source: Source,
+    },
     /// 代わりの主張を作らず誤りを撤回する。
     Retract { source: Source },
     /// 後続記録のない撤回済み記録を同じ履歴系列のまま復帰させる。
@@ -113,6 +120,9 @@ pub struct Search {
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Get {
+    /// 一意に決まる対象から同じ時点の関係を両方向に何段辿るか（1〜3、既定1）。履歴と併用不可。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depth: Option<u8>,
     /// 記録 UUID、対象 UUID、対象名、従来のトピック、別名。対象が曖昧なら候補の UUID で再取得する。
     pub key: String,
     /// この時点で有効な状態と、この瞬間の出来事を調べる。

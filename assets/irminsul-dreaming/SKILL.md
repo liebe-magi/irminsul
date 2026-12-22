@@ -105,7 +105,7 @@ description: Irminsul のデータディレクトリで Dreaming を実行する
 
 `revision` の直下に操作名を一つだけ置く。実際に状況が変わった場合は `revision.change` に `at` と `replacement`、撤回は `revision.retract` に `source` を渡す。推論は `kind: inference` とし、根拠の記録 ID を明示する。競合したら再取得し、解決不能なら保留する。
 
-## 対象を同定する（スキーマ 6）
+## 対象を同定する（スキーマ 6 以降）
 
 1. `irminsul entity-index` の `entities` と `pending_memory_ids` を見る。差分確認済みの旧記録も含む。`inspect <記録ID>` の `mentions` と原文・出典を照合する。未分類は正常な状態。全件に対象や Wiki を作る必要はない。
 2. 名前だけで決めず、別名や型番・時期で絞り、`inspect <対象UUID>` で確認する。根拠が弱ければ保留する。新規対象が必要なときだけ `create` する。
@@ -121,6 +121,28 @@ description: Irminsul のデータディレクトリで Dreaming を実行する
 ```
 
 誤同定は `assign` で付け直すか、`unassign` に言及 ID と版だけを渡す。統合と解除では元の紐付けを保持する。`version_conflict` や応答消失時は再取得して確認する。対象の編集では記録の版・差分位置は動かない。`correct` と `change` の後続にも必要な対象は `entity_ids`、未同定の呼称は `mentions` に再指定する。
+
+## 対象間の関係を照合する（スキーマ 7）
+
+1. `irminsul relation-index` で既存の関係と `state` を確認する。差分に出ない紐付け変更もある。`--history` で旧版を含めて確認できる。`verified` は版が一致している意味で、現在有効かは `inspect` で調べる。
+2. 原記録の本文・出典・期間と両端の言及を照合する。共起だけでは作らない。根拠が足りない候補や矛盾は確認事項に残す。次は「写真サービスが機器 A で稼働」と明記した継続記録から `irminsul relation-edit` で関係を作る例。`from` と `to` は引用記録の `mentions[].entity_id`、`sources` は記録 ID と版に置き換える。
+
+```json
+{
+  "op": "create",
+  "relation": {
+    "from": "0f096fc6-234b-47ae-9e71-6b28468543bc",
+    "to": "27ab511e-c645-4453-9dc9-793d0d1fbfde",
+    "kind": "runs_on",
+    "basis": "stated",
+    "sources": [{"id": "339ffb3f-b405-4b44-bbbc-b21f8385bcac", "version": 1}]
+  }
+}
+```
+
+3. 計画なら `basis` は `planned`。推論は `inference` とし、`relation.reason` に判断理由を書く。前提となる申告・資料・観測を直接引用する。根拠の期間の共通部分が関係の期間になる。開始不明の記録に開始時刻を補わない。
+4. 移設時は `change` で前後を分ける。切替時刻の訂正は後続記録に `correct` の `revision.retime` を使い、`at`、直前の記録の `previous_id` と `previous_version`、`source` を渡す。両方の版が進む。失効した関係は本文・言及も再確認し、上の例の `op` を `replace` に変え、最上位に関係の `id` と `version` を追加して全体を再指定する。旧稼働先の関係と新しい稼働先の関係は別 ID で残す。
+5. 関係自体が誤りなら `{"op":"retract","id":"<関係UUID>","version":1,"reason":"対象の取り違え"}`。原記録は変わらない。応答消失・競合時には一覧を再取得する。`irminsul inspect <対象UUID> --at <RFC3339> --depth 2` で切替の前後を両方向から確かめる。計画は `plans` に分かれる。関係の変更だけでは既存の Wiki は失効しないため、影響する説明も点検する。
 
 ## Wiki の反映
 

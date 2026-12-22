@@ -19,7 +19,7 @@ irminsul version                               Show server version, schema, and 
 irminsul skill show [irminsul | remote | dreaming]
 irminsul skill check <file> [irminsul | remote | dreaming]
 irminsul remote search <query> [--history | --at <RFC3339>]
-irminsul remote inspect <key> [--history | --at <RFC3339>]
+irminsul remote inspect <key> [--history | [--at <RFC3339>] [--depth 1..3]]
 irminsul remote record | correct               Read arguments from stdin; uses IRMINSUL_REMOTE_URL
                                                and IRMINSUL_REMOTE_TOKEN_FILE for all remote commands
 irminsul [--dir <data-directory>] <command>    Default: working directory
@@ -34,6 +34,8 @@ irminsul [--dir <data-directory>] <command>    Default: working directory
   wiki-index                                    List topics and page freshness
   wiki-publish                                  Read one Wiki page as JSON from stdin
   wiki-unpublish <topic>                        Remove only the published page
+  relation-index [--history]                   List relations, including invalidated evidence
+  relation-edit                                Read a local relation edit as JSON from stdin
   entity-index                                 List entities and memories needing identification
   entity-edit                                  Read a local entity edit as JSON from stdin
   topic-rename <old> <new>                      Rename topic and keep old slug as alias
@@ -44,7 +46,7 @@ irminsul [--dir <data-directory>] <command>    Default: working directory
   dream-lock --renew <token> [--ttl <seconds>]  Extend an existing Dreaming lock
   dream-unlock <token> | --force [--allow-active]
                                                 Release the cooperative Dreaming lock
-  inspect <key> [--history | --at <RFC3339>]
+  inspect <key> [--history | [--at <RFC3339>] [--depth 1..3]]
   search <query> [--history | --at <RFC3339>]
   record | correct                              Read one MCP arguments object from stdin
   forget <id> [--chain] [--dry-run] [--reason <text> --yes]
@@ -71,6 +73,8 @@ pub fn is_command(arg: &str) -> bool {
             | "wiki-index"
             | "wiki-publish"
             | "wiki-unpublish"
+            | "relation-index"
+            | "relation-edit"
             | "entity-index"
             | "entity-edit"
             | "topic-rename"
@@ -148,6 +152,12 @@ fn parse_forget<'a>(
 }
 
 pub fn lookup_args(command: &str, key: &str, flags: &[&str]) -> Result<Lookup, SetupError> {
+    let (flags, depth) = match flags {
+        [rest @ .., "--depth", depth] | ["--depth", depth, rest @ ..] if command == "inspect" => {
+            (rest, Some(depth.parse()?))
+        }
+        _ => (flags, None),
+    };
     let (at, history) = match flags {
         [] => (None, false),
         ["--history"] => (None, true),
@@ -156,7 +166,12 @@ pub fn lookup_args(command: &str, key: &str, flags: &[&str]) -> Result<Lookup, S
     };
     let key = key.to_owned();
     Ok(if command == "inspect" {
-        Lookup::Get(Get { key, at, history })
+        Lookup::Get(Get {
+            key,
+            at,
+            history,
+            depth,
+        })
     } else {
         Lookup::Search(Search {
             query: key,
@@ -189,7 +204,7 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
     };
     let writable = matches!(
         args,
-        ["record" | "correct" | "wiki-publish" | "entity-edit"]
+        ["record" | "correct" | "wiki-publish" | "entity-edit" | "relation-edit"]
             | ["wiki-unpublish" | "source-register", _]
             | [
                 "finish-dream" | "source-finish" | "topic-rename" | "alias-remove",
@@ -245,6 +260,14 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
         store::enable_wal(&db)?;
     }
     let value = match args {
+        ["relation-index"] | ["relation-index", "--history"] => {
+            irminsul::relations::index(&db, args.len() == 2)?
+        }
+        ["relation-edit"] => irminsul::relations::edit(
+            &mut db,
+            &local_actor(&dir)?,
+            serde_json::from_reader(io::stdin().lock())?,
+        )?,
         ["entity-index"] => entities::index(&db)?,
         ["entity-edit"] => entities::edit(
             &mut db,
