@@ -55,7 +55,7 @@ irminsul [--dir <data-directory>] <command>    Default: working directory
   inspect <key> [--history | [--at <RFC3339>] [--depth 1..3]]
   search <query> [--history | --at <RFC3339>]
   record | correct                              Read one MCP arguments object from stdin
-  forget <id> [--chain] [--dry-run] [--reason <text> --yes]
+  forget <id> [--chain] [--dry-run [--audit-terms]] [--reason <text> --yes]
                                                 Irreversibly delete memory (run backup and --dry-run first; --yes required)";
 
 pub fn is_command(arg: &str) -> bool {
@@ -102,16 +102,23 @@ pub fn is_command(arg: &str) -> bool {
     )
 }
 
-const FORGET_FLAGS: &[&str] = &["--chain", "--dry-run", "--reason", "--yes"];
+const FORGET_FLAGS: &[&str] = &["--chain", "--dry-run", "--reason", "--yes", "--audit-terms"];
 
-fn parse_forget<'a>(
-    args: &'a [&'a str],
-) -> Result<(&'a str, bool, bool, Option<&'a str>), SetupError> {
+struct ForgetArgs<'a> {
+    id: &'a str,
+    chain: bool,
+    dry_run: bool,
+    audit_terms: bool,
+    reason: Option<&'a str>,
+}
+
+fn parse_forget<'a>(args: &'a [&'a str]) -> Result<ForgetArgs<'a>, SetupError> {
     let [id, rest @ ..] = args else {
         return Err(USAGE.into());
     };
     let mut chain = false;
     let mut dry_run = false;
+    let mut audit_terms = false;
     let mut confirmed = false;
     let mut reason = None;
     let mut iter = rest.iter();
@@ -128,6 +135,12 @@ fn parse_forget<'a>(
                     return Err("duplicate --dry-run flag".into());
                 }
                 dry_run = true;
+            }
+            "--audit-terms" => {
+                if audit_terms {
+                    return Err("duplicate --audit-terms flag".into());
+                }
+                audit_terms = true;
             }
             "--yes" => {
                 if confirmed {
@@ -149,6 +162,9 @@ fn parse_forget<'a>(
         }
     }
     if !dry_run {
+        if audit_terms {
+            return Err("--audit-terms requires --dry-run".into());
+        }
         if reason.is_none() {
             return Err("forget requires --reason <text> (or use --dry-run to preview)".into());
         }
@@ -159,7 +175,13 @@ fn parse_forget<'a>(
             );
         }
     }
-    Ok((id, chain, dry_run, reason))
+    Ok(ForgetArgs {
+        id,
+        chain,
+        dry_run,
+        audit_terms,
+        reason,
+    })
 }
 
 pub fn many_args(keys: &[&str]) -> Result<GetMany, SetupError> {
@@ -233,7 +255,7 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
                 _
             ]
             | ["source-relocate", _, _, _]
-    ) || forget_args.is_some_and(|(_, _, dry_run, _)| !dry_run);
+    ) || forget_args.as_ref().is_some_and(|args| !args.dry_run);
     let mut db = workspace::open(&dir.join(workspace::DB), writable)?;
     match args {
         ["check"] => return workspace::check(&db, false),
@@ -361,7 +383,16 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
             serde_json::from_reader(io::stdin().lock())?,
         )?,
         ["forget", ..] => {
-            let (id, chain, dry_run, reason) = forget_args.expect("parsed forget args");
+            let ForgetArgs {
+                id,
+                chain,
+                dry_run,
+                audit_terms,
+                reason,
+            } = forget_args.expect("parsed forget args");
+            if audit_terms {
+                return Ok(store::forget_audit_preview(&mut db, id.parse()?, chain)?);
+            }
             let actor = if dry_run {
                 String::new()
             } else {

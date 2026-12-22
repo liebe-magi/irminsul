@@ -100,6 +100,8 @@ MCP の `memory_get_many` に `{"keys":["camera-a","trip-kit"]}` を渡す。JSO
 
 対象、言及、記録の版は独立。対象の改名・統合理由と解除履歴はローカル DB の `entity_events` で確認できる。対象の整理は記録の版、既存の再送控え、Dreaming の差分位置を変えない。忘却時は[対象と紐付けの削除範囲](memory.md#4-訂正の反映と忘却)も確認する。
 
+対象の改名・別名追加で同名の別対象や従来のトピック／別名と衝突した場合、編集結果の `ambiguous_key` にキーと候補（`entities`、`topics`）が付く。次の取得では対象 UUID で選ぶ。記録や訂正の `entity_ids` に存在しない対象または重複した UUID があれば、操作全体を拒否し、MCP と JSON API は `unknown_entity_id` または `duplicate_entity_id` と該当する `entity_id` を返す。JSON API のステータスは順に 404 と 400。
+
 ### 対象間の関係
 
 スキーマ 7 では、対象どうしの関係に ID と版を付けて保存する。旧 DB の復元時は関係が空の状態から始める。関係を作るか、何を根拠にするかは原文を読んだエージェントが判断する。既存の対象・言及・Wiki はそのまま維持する。
@@ -215,9 +217,11 @@ MCP の `memory_get_many` に `{"keys":["camera-a","trip-kit"]}` を渡す。JSO
 | `wiki-unpublish <topic>` | 被リンクのない旧形式の登録版を取り下げる。原記録と作業ファイルは維持 |
 | `dream-lock [--ttl <sec>]` / `--renew <token>` / `dream-unlock <token> \| --force [--allow-active]` | 同一端末・同一 OS ユーザー内での Dreaming 同士の重複を防ぐ任意協力ロック（`dreaming/` への `flock` で全操作を直列化、TTL 1〜604800 秒・既定 1800 秒、`--renew` は `Active` のみで取得から最大 24 時間まで）。失効時は `reclaimed: true` 付きで自動回収（旧形式ロックは `acquired_at`＋既定 TTL で推定）。有効期限内ロックへの素の `--force` は拒否し、`--force` は失効・破損・読取不能ロック回収用とする（緊急時は `--force --allow-active` で警告付き解放）。日常の MCP・CLI 書き込みはブロックしない |
 | `finish-dream <after> <through> <token>` | 確認した範囲の終端、実行者、完了時刻を DB に残す。差分取得時の `token` と現在の範囲が一致する場合のみ完了する。記憶の変更は発生しない |
-| `forget <id> [--chain] [--dry-run] [--reason <text> --yes]` | 本人承認に基づく不可逆な物理削除（復旧不可。事前に `backup` と `--dry-run` を推奨し、本実行は `--reason` と `--yes` が必須）。本文・履歴・FTS5・引用 Wiki・再送控えを消去し、DB 固有ソルト付きハッシュで復活を防ぐ。他接続競合で `VACUUM` できない場合は `compacted: false` と警告を返す。`--reason` には忘却対象の本文や固有名詞を書かない |
+| `forget <id> [--chain] [--dry-run [--audit-terms]] [--reason <text> --yes]` | 本人承認に基づく不可逆な物理削除（復旧不可。事前に `backup` と `--dry-run` を推奨し、本実行は `--reason` と `--yes` が必須）。本文・履歴・FTS5・引用 Wiki・再送控えを消去し、DB 固有ソルト付きハッシュで復活を防ぐ。他接続競合で `VACUUM` できない場合は `compacted: false` と警告を返す。`--reason` には忘却対象の本文や固有名詞を書かない |
 | `check [--full]` | スキーマ、主要な表・列・トリガー、SQLite の整合性と外部キーを検査。`--full` で一時コピーに対する FTS5 整合性も検証。`forget_meta` 表欠損時は `forget_meta_missing: true`（`backup`→`restore` で修復可）、ソルトの異常時は `missing_claim_salt` で失敗する |
 | `backup [--output <path>]` / `restore` | 下記の DB スナップショットの作成（任意出力先指定可）と新規ディレクトリへの復元 |
+
+Paimon の残存点検に使う場合は、忘却前に `irminsul forget <記録ID> --dry-run --audit-terms` の JSON を `paimon --dir <プロファイル> audit --forget-preview` へパイプする。必要なら両方のコマンドに通常どおりデータディレクトリや点検条件を指定する。関連する名前・別名・言及・UUID を `audit_terms` に含むため、出力は非公開のプロファイル点検に限って扱う。検索語は1行の表記に限り、本文・言い換えの点検に必要な語は Paimon 側で補う。
 
 **差分を失わないための規則**　スキーマ 2 で導入した `dream_changes` に記録の追加と版の更新をトリガーで記録する。訂正では元の記録の更新と新しい記録の追加が別々に並ぶ。スキーマ 1 から移行したときは既存の各記録の最新版を一度ずつ登録する。過去の撤回理由は引き続き履歴から取得する。原資料・対象・関係・Wiki の編集や登録だけでは変更一覧に載らない。未反映の判定は整理の完了位置から独立している。変更が空でも索引で失効ページや移行時の未登録トピックを確認できる。
 

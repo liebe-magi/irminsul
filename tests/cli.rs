@@ -1966,6 +1966,8 @@ fn entity_identification_is_reversible_and_independent_of_the_record() {
     };
     let a = camera();
     let b = camera();
+    let collision = edit(json!({"op":"alias_add","id":b,"version":1,"alias":"試作甲"})).unwrap();
+    assert!(collision.get("ambiguous_key").is_none());
     let mut req = json!({"request_id":Uuid::new_v4(),"mentions":["試作機"],"fact":{"text":"白色","source":{"kind":"statement","reference":"台帳1"}}});
     let saved = cli(&dir, &["record"], Some(&req)).unwrap();
     let id = saved["id"].as_str().unwrap();
@@ -1991,7 +1993,15 @@ fn entity_identification_is_reversible_and_independent_of_the_record() {
         "depth_requires_unique_entity"
     );
     assert_eq!(ambiguous["records"], json!([]));
-    edit(json!({"op":"rename","id":a,"version":1,"name":"試作甲"})).unwrap();
+    let renamed = edit(json!({"op":"rename","id":a,"version":1,"name":"試作甲"})).unwrap();
+    assert_eq!(
+        renamed["ambiguous_key"]["entities"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    edit(json!({"op":"alias_remove","id":b,"version":2,"alias":"試作甲"})).unwrap();
     assert_eq!(cmd(&["inspect", "試作甲"])["records"][0]["id"], id);
     assert_eq!(
         cmd(&["inspect", "試作機"])["entities"]
@@ -2003,7 +2013,7 @@ fn entity_identification_is_reversible_and_independent_of_the_record() {
 
     let second = json!({"request_id":Uuid::new_v4(),"entity_ids":[b],"fact":{"text":"青色","source":{"kind":"statement","reference":"台帳2"}}});
     let second_id = cli(&dir, &["record"], Some(&second)).unwrap()["id"].clone();
-    edit(json!({"op":"merge","id":b,"version":1,"into":a,"reason":"同一と仮定"})).unwrap();
+    edit(json!({"op":"merge","id":b,"version":3,"into":a,"reason":"同一と仮定"})).unwrap();
     for key in [&a, &b] {
         let joined = cmd(&["inspect", key]);
         assert_eq!(joined["reference"]["key"], *key);
@@ -2013,7 +2023,7 @@ fn entity_identification_is_reversible_and_independent_of_the_record() {
         assert_eq!(joined["records"][1]["mentions"][0]["resolved_id"], a);
     }
     assert!(edit(json!({"op":"merge","id":a,"version":2,"into":b,"reason":"循環"})).is_err());
-    edit(json!({"op":"unmerge","id":b,"version":2,"reason":"製造番号が異なる"})).unwrap();
+    edit(json!({"op":"unmerge","id":b,"version":4,"reason":"製造番号が異なる"})).unwrap();
     assert_eq!(cmd(&["inspect", &b])["records"][0]["id"], second_id);
     let history = cmd(&["inspect", &a, "--history"]);
     assert_eq!(history["records"].as_array().unwrap().len(), 1);
@@ -2061,7 +2071,52 @@ fn many_to_many_links_survive_restore_and_forget_only_removes_exclusive_entities
     invalid["entity_ids"] = json!([shared, Uuid::new_v4()]);
     assert_eq!(
         cli(&dir, &["record"], Some(&invalid)).unwrap_err(),
-        "not_found"
+        format!(
+            "unknown_entity_id: {}",
+            invalid["entity_ids"][1].as_str().unwrap()
+        )
+    );
+    invalid["entity_ids"] = json!([shared, shared]);
+    assert_eq!(
+        cli(&dir, &["record"], Some(&invalid)).unwrap_err(),
+        format!("duplicate_entity_id: {shared}")
+    );
+    let preview = cli(&dir, &["forget", id, "--dry-run", "--audit-terms"], None).unwrap();
+    for term in [id, &private, &shared, "試験呼称", "共用端末"] {
+        assert!(
+            preview["audit_terms"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(term))
+        );
+    }
+    assert!(
+        !preview["audit_terms"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("移設"))
+    );
+    assert!(
+        cli(
+            &dir,
+            &["forget", id, "--audit-terms", "--yes", "--reason", "試験"],
+            None
+        )
+        .is_err()
+    );
+    assert!(
+        cli(
+            &dir,
+            &["forget", id, "--dry-run", "--audit-terms", "--audit-terms"],
+            None
+        )
+        .is_err()
+    );
+    assert!(
+        cli(&dir, &["forget", id, "--dry-run"], None)
+            .unwrap()
+            .get("audit_terms")
+            .is_none()
     );
     invalid["entity_ids"] = json!([]);
     invalid["aliases"] = json!(["未分類"]);
@@ -2204,7 +2259,10 @@ fn exact_topic_lookup_survives_entity_name_collision_and_correction_reidentifies
         "entity_ids":[Uuid::new_v4()]});
     assert_eq!(
         cli(&dir, &["correct"], Some(&correction)).unwrap_err(),
-        "not_found"
+        format!(
+            "unknown_entity_id: {}",
+            correction["entity_ids"][0].as_str().unwrap()
+        )
     );
     assert_eq!(run(&["inspect", aid], None)["records"][0]["version"], 1);
     correction["entity_ids"] = json!([bid]);

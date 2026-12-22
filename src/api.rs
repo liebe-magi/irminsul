@@ -70,7 +70,7 @@ async fn memory(
             Ok(Json(input)) => {
                 match run_store(db, agent.name, move |db, actor| input.execute(db, actor)).await {
                     Ok(value) => (StatusCode::OK, value),
-                    Err(error) => (status(&error), json!({"error":error.to_string()})),
+                    Err(error) => (status(&error), error.body()),
                 }
             }
             Err(rejection) => (rejection.status(), json!({"error":"invalid_input"})),
@@ -82,9 +82,12 @@ async fn memory(
 fn status(error: &ExecutionError) -> StatusCode {
     match error {
         ExecutionError::Store(
-            Error::Invalid | Error::WikiRequiresCurrent | Error::DepthRequiresEntity,
+            Error::Invalid
+            | Error::WikiRequiresCurrent
+            | Error::DepthRequiresEntity
+            | Error::DuplicateEntity(_),
         ) => StatusCode::BAD_REQUEST,
-        ExecutionError::Store(Error::Missing) => StatusCode::NOT_FOUND,
+        ExecutionError::Store(Error::Missing | Error::UnknownEntity(_)) => StatusCode::NOT_FOUND,
         ExecutionError::Store(
             Error::Conflict
             | Error::AlreadyWithdrawn

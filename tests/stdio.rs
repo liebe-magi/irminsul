@@ -110,6 +110,31 @@ fn two_stdio_processes_require_config_and_share_committed_records() {
         assert_eq!(ann["idempotentHint"], true, "{name}: {ann}");
         assert_eq!(ann["openWorldHint"], false, "{name}: {ann}");
     }
+    let schema = &tools
+        .iter()
+        .find(|tool| tool["name"] == "memory_get")
+        .unwrap()["inputSchema"]["properties"]["depth"];
+    let numeric = if schema.get("minimum").is_some() {
+        schema
+    } else {
+        &schema["anyOf"][0]
+    };
+    assert_eq!(numeric["minimum"].as_f64(), Some(1.0));
+    assert_eq!(numeric["maximum"].as_f64(), Some(3.0));
+    let entity = uuid::Uuid::new_v4();
+    let rejected = a.request(
+        20,
+        "tools/call",
+        json!({"name":"memory_record","arguments":{
+            "request_id":uuid::Uuid::new_v4(),"entity_ids":[entity],
+            "fact":{"text":"架空の端末","source":{"kind":"statement","reference":"試験"}}
+        }}),
+    );
+    assert_eq!(rejected["isError"], true);
+    assert_eq!(
+        rejected["structuredContent"],
+        json!({"error":"unknown_entity_id","entity_id":entity})
+    );
     let created = a.request(
         3,
         "tools/call",

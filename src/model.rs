@@ -122,6 +122,7 @@ pub struct Search {
 pub struct Get {
     /// 一意に決まる対象から同じ時点の関係を両方向に何段辿るか（1〜3、既定1）。履歴と併用不可。
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 3))]
     pub depth: Option<u8>,
     /// 記録・対象・Wiki ページ・節の UUID、対象名、従来のトピック、別名。対象が曖昧なら候補の UUID で再取得する。ページ・節は通常取得のみ。
     pub key: String,

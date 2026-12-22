@@ -85,7 +85,7 @@ impl Akasha {
     ) -> CallToolResult {
         match run_store(self.db.clone(), self.actor.clone(), operation).await {
             Ok(data) => CallToolResult::structured(data),
-            Err(err) => CallToolResult::structured_error(json!({"error":err.to_string()})),
+            Err(err) => CallToolResult::structured_error(err.body()),
         }
     }
 }
@@ -96,6 +96,20 @@ enum ExecutionError {
     Unavailable,
     #[error(transparent)]
     Store(#[from] store::Error),
+}
+
+impl ExecutionError {
+    fn body(&self) -> Value {
+        match self {
+            Self::Store(store::Error::UnknownEntity(id)) => {
+                json!({"error":"unknown_entity_id","entity_id":id})
+            }
+            Self::Store(store::Error::DuplicateEntity(id)) => {
+                json!({"error":"duplicate_entity_id","entity_id":id})
+            }
+            _ => json!({"error":self.to_string()}),
+        }
+    }
 }
 
 async fn run_store(
