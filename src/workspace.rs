@@ -420,6 +420,9 @@ fn verify(db: &Connection) -> Result<VerifyInfo, SetupError> {
             return Err("broken relation reference".into());
         }
     }
+    if version >= 8 {
+        irminsul::articles::verify(db)?;
+    }
     let result: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if result != "ok" || db.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err("database integrity check failed".into());
@@ -507,6 +510,12 @@ fn verify_fts(copy: &Connection, version: i64) -> Result<(), SetupError> {
         "INSERT INTO fulltext(fulltext, rank) VALUES('integrity-check', 1)",
         [],
     )?;
+    if version >= 8 {
+        copy.execute(
+            "INSERT INTO article_fts(article_fts,rank) VALUES('integrity-check',1)",
+            [],
+        )?;
+    }
     if version >= 3 {
         copy.execute(
             "INSERT INTO wiki_fulltext(wiki_fulltext, rank) VALUES('integrity-check', 1)",

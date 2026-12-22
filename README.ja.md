@@ -8,7 +8,7 @@
 
 Irminsul（世界樹）は、一人の利用者が複数の AI エージェント（Codex・Claude Code・Antigravity・T3 Code 等）と共有する長期記憶の正本です。Rust と SQLite で動作するローカルの **MCP サーバー** および **CLI** を提供します。
 
-> **現在のステータス**：v0.4.0（スキーマ 7）。ローカル環境での実運用に対応しています（リモート公開や会話ログの自動取り込みは未対応）。ライセンスは `MIT OR Apache-2.0` です。
+> **現在のステータス**：v0.4.0（スキーマ 8）。ローカル環境での実運用に対応しています（リモート公開や会話ログの自動取り込みは未対応）。ライセンスは `MIT OR Apache-2.0` です。
 
 ---
 
@@ -189,6 +189,7 @@ irminsul remote search 'カメラ'
 | `irminsul changes --since-last-dream` / `finish-dream <after> <through>` | 前回 Dreaming 以降の未整理変更を取得し、確認完了位置を進める |
 | `irminsul dream-lock [--ttl <s> \| --renew <token>]` / `dream-unlock` | Dreaming の任意協力ロックを取得・延長・解放する |
 | `irminsul source-register` / `source-index` / `source-read` / `source-finish` | `sources/` 配下の原資料を版管理し、確認完了を記録する |
+| `irminsul wiki-edit` / `wiki-history <ページID>` | [複数ページと節](docs/runtime.md#wiki-と未反映の記憶)の一括公開・編集履歴の確認。`inspect` でページ・節の UUID からリンクと被リンクを辿れる |
 | `irminsul wiki-index` / `wiki-publish` / `wiki-unpublish` | 根拠付き Wiki ページの一覧表示・登録・取り下げを行う |
 | `irminsul relation-index` / `relation-edit` | [根拠と期間付きの関係](docs/runtime.md#対象間の関係)をローカルで一覧・編集する。`inspect <対象UUID> --depth 2` や MCP の `memory_get` で両方向に辿れる |
 | `irminsul entity-index` / `entity-edit` | 対象と未同定記録を一覧し、標準入力の JSON で[同定・改名・統合・解除](docs/runtime.md#対象の同定)を行う（ローカル専用） |
@@ -233,7 +234,7 @@ irminsul source-finish "$id" "$doc_version"
 
 #### Wiki を登録して検索する例（`fish` + `jq`）
 
-作業用の Markdown は自動で配信されず、`wiki-publish` で根拠となる記録 ID・版とともに明示登録した内容だけが全クライアントへ配信されます。
+作業用の Markdown は自動で配信されず、`wiki-edit` または旧形式の `wiki-publish` で根拠となる記録 ID・版とともに明示登録した内容だけが全クライアントへ配信されます。
 
 ```fish
 printf '%s\n' '# 旅行機材' '試験会話1で、カメラの色は白と申告された。' > wiki/camera-a.md

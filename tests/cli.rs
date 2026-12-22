@@ -2422,3 +2422,324 @@ fn every_cited_endpoint_is_checked_and_forgetting_an_old_citation_removes_the_wh
     );
     assert_eq!(cmd(&["check", "--full"])["integrity"], "ok");
 }
+
+#[test]
+fn wiki_cross_topic_sections_links_cycles_moves_and_atomic_conflicts() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "local"], None).unwrap();
+    let dir = root.path().join("tree");
+    let run = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let edit = |pages: Value| cli(&dir, &["wiki-edit"], Some(&json!({"pages":pages})));
+    let save = |text: &str| {
+        cli(
+            &dir,
+            &["record"],
+            Some(&json!({"request_id":Uuid::new_v4(),
+       "fact":{"text":text,"source":{"kind":"statement","reference":"試験"}}})),
+        )
+        .unwrap()["id"]
+            .clone()
+    };
+    let x = save("一号機の記録");
+    let y = save("二号機の記録");
+    let [a, b, c, s, t, u] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+    let mut first = json!({"id":s,"version":0,"markdown":"旧説明甲","questions":["非表示の問い"],"sources":[{"id":x,"version":1}]});
+    let mut second =
+        json!({"id":t,"version":0,"markdown":"独立した解説","sources":[{"id":y,"version":1}]});
+    let mut alpha =
+        json!({"id":a,"version":0,"title":"比較見出し","sections":[first,second],"links":[b]});
+    let mut beta = json!({"id":b,"version":0,"title":"判断","links":[a],"sections":[{"id":u,"version":0,"markdown":"派生した結論","requires":[{"id":s,"version":1}]}]});
+    let mut toc = json!({"id":c,"version":0,"title":"案内","links":[a,b]});
+    assert_eq!(edit(json!([alpha])).unwrap_err(), "not_found");
+    assert_eq!(run(&["wiki-index"])["pages"], json!([]));
+    edit(json!([alpha, beta, toc])).unwrap();
+    let page = |key: &str| run(&["inspect", key])["wiki"][0].clone();
+    assert_eq!(page(&s)["id"], a);
+    assert_eq!(page(&a)["backlinks"].as_array().unwrap().len(), 2);
+    assert_eq!(page(&b)["sources"][0]["id"], x);
+    assert_eq!(run(&["search", "非表示の問い"])["wiki"][0]["id"], a);
+    assert_eq!(edit(json!([alpha])).unwrap_err(), "version_conflict");
+    first["version"] = json!(1);
+    second["version"] = json!(1);
+    alpha["version"] = json!(1);
+    alpha["sections"] = json!([first, second]);
+    beta["version"] = json!(1);
+    beta["sections"][0]["version"] = json!(1);
+    toc["version"] = json!(1);
+    let mut cycle = alpha.clone();
+    cycle["sections"][0]["requires"] = json!([{"id":u,"version":1}]);
+    assert!(edit(json!([toc, cycle])).is_err());
+    assert_eq!(page(&c)["version"], 1);
+    let mut invalid = beta.clone();
+    invalid["sections"][0]["requires"][0]["version"] = json!(2);
+    assert!(edit(json!([invalid])).is_err());
+    // 旧ページから二つの行き先を案内し、移動した節への依存はそのまま保つ。
+    alpha = json!({"id":a,"version":1,"title":"移転先","redirects":[b,c]});
+    toc["sections"] = json!([first]);
+    beta["sections"].as_array_mut().unwrap().push(second);
+    edit(json!([alpha, beta, toc])).unwrap();
+    assert_eq!(page(&a)["redirects"], json!([b, c]));
+    let targets = json!([{"id":b,"title":"判断"},{"id":c,"title":"案内"}]);
+    assert_eq!(page(&a)["redirect_targets"], targets);
+    assert_eq!(
+        run(&["search", "移転先"])["wiki"][0]["redirect_targets"],
+        targets
+    );
+    assert_eq!(page(&s)["id"], c);
+    assert_eq!(page(&s)["sections"][0]["version"], 1);
+    assert_eq!(page(&b)["state"], "current");
+    assert_eq!(
+        run(&["wiki-history", &a])["editions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let backup = run(&["backup"]);
+    cli(
+        root.path(),
+        &[
+            "restore",
+            backup["backup"].as_str().unwrap(),
+            "copy",
+            "reader",
+        ],
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        cli(&root.path().join("copy"), &["inspect", &b], None).unwrap()["wiki"][0],
+        page(&b)
+    );
+    let retract = json!({"request_id":Uuid::new_v4(),"id":x,"version":1,"reason":"試験",
+        "revision":{"retract":{"source":{"kind":"statement","reference":"確認"}}}});
+    cli(&dir, &["correct"], Some(&retract)).unwrap();
+    assert_eq!(page(&c)["state"], "stale");
+    assert_eq!(
+        page(&a)["redirect_targets"],
+        json!([{"id":b,"title":null},{"id":c,"title":null}])
+    );
+    assert_eq!(page(&b)["state"], "partial");
+    assert_eq!(page(&b)["markdown"], "独立した解説");
+    assert!(page(&b)["title"].is_null());
+    assert_eq!(page(&a)["state"], "current");
+    for word in ["旧説明甲", "派生した結論", "非表示の問い", "判断", "案内"] {
+        assert_eq!(run(&["search", word])["wiki"], json!([]), "{word}");
+        assert!(!page(&b).to_string().contains(word));
+    }
+    let dry = run(&["forget", x.as_str().unwrap(), "--dry-run"]);
+    let erased = run(&["forget", x.as_str().unwrap(), "--reason", "試験", "--yes"]);
+    assert_eq!(dry["affected_wiki"], erased["affected_wiki"]);
+    assert_eq!(page(&b)["markdown"], "独立した解説");
+    assert_eq!(page(&a)["redirects"], json!([b]));
+    for id in [&a, &b, &c] {
+        let h = run(&["wiki-history", id]).to_string();
+        assert!(
+            !h.contains("旧説明甲") && !h.contains("派生した結論") && !h.contains("非表示の問い")
+        );
+    }
+    assert_eq!(run(&["check", "--full"])["integrity"], "ok");
+    assert_eq!(edit(json!([{"version":0,"title":"再登録","sections":[{"version":0,"markdown":"旧説明甲","sources":[{"id":y,"version":1}]}]}])).unwrap_err(),"forgotten_claim");
+}
+
+#[test]
+fn wiki_relation_and_mention_versions_guard_independent_sections() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "local"], None).unwrap();
+    let dir = root.path().join("tree");
+    let send = |cmd: &str, v: Value| cli(&dir, &[cmd], Some(&v)).unwrap();
+    let [a, b] = ["host", "client"]
+        .map(|name| send("entity-edit", json!({"op":"create","name":name}))["id"].clone());
+    let write = |text: &str| {
+        send("record",json!({"request_id":Uuid::new_v4(),"entity_ids":[a,b],"valid_from":"2025-01-01T00:00:00Z",
+        "fact":{"text":text,"source":{"kind":"statement","reference":"試験"}}}))["id"].clone()
+    };
+    let x = write("接続確認");
+    let rel = send(
+        "relation-edit",
+        json!({"op":"create","relation":{"from":a,"to":b,"kind":"depends_on","basis":"stated","sources":[{"id":x,"version":1}]}}),
+    );
+    let doc = send(
+        "wiki-edit",
+        json!({"pages":[{"version":0,"title":"試験機材","sections":[
+            {"version":0,"markdown":"依存説明","relations":[rel]},
+            {"version":0,"markdown":"同定説明","entities":[a],"sources":[{"id":x,"version":1}]}
+        ]}]}),
+    );
+    let id = doc["pages"][0]["id"].as_str().unwrap();
+    let page = || cli(&dir, &["inspect", id], None).unwrap()["wiki"][0].clone();
+    let extra = write("追加の記録");
+    assert_eq!(page()["unreflected"][0]["id"], extra);
+    send(
+        "relation-edit",
+        json!({"op":"retract","id":rel["id"],"version":1,"reason":"試験"}),
+    );
+    assert_eq!(page()["markdown"], "同定説明");
+    let found = cli(&dir, &["inspect", x.as_str().unwrap()], None).unwrap();
+    let m = found["records"][0]["mentions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["entity_id"] == a)
+        .unwrap();
+    send(
+        "entity-edit",
+        json!({"op":"unassign","mention_id":m["id"],"version":m["version"]}),
+    );
+    assert_eq!(page()["state"], "stale");
+    assert!(!page().to_string().contains("同定説明"));
+}
+
+#[test]
+fn legacy_wiki_can_be_promoted_without_changing_its_id_or_reviving_a_stale_claim() {
+    let root = tempfile::tempdir().unwrap();
+    let mut db = Connection::open(root.path().join("irminsul.sqlite3")).unwrap();
+    for sql in [
+        include_str!("../src/schema.sql"),
+        include_str!("../src/dreaming.sql"),
+        include_str!("../src/wiki.sql"),
+        include_str!("../src/sources.sql"),
+        include_str!("../src/forget.sql"),
+        include_str!("../src/entities.sql"),
+        include_str!("../src/relations.sql"),
+    ] {
+        db.execute_batch(sql).unwrap();
+    }
+    let rec = store::record(&mut db, "test", serde_json::from_value(record()).unwrap()).unwrap();
+    let input = json!({"topic":"camera-a","markdown":"# 古い表題\n旧色の説明","sources":[{"id":rec["id"],"version":1}]});
+    irminsul::wiki::publish(
+        &mut db,
+        "test",
+        serde_json::from_value(input.clone()).unwrap(),
+    )
+    .unwrap();
+    let change=store::correct(&mut db,"test",serde_json::from_value(json!({"id":rec["id"],"version":1,
+        "request_id":Uuid::new_v4(),"reason":"訂正","revision":{"correct":{"replacement":{"text":"銀色","source":{"kind":"statement","reference":"再確認"}}}}})).unwrap()).unwrap();
+    drop(db);
+    let snap = cli(root.path(), &["backup"], None).unwrap();
+    cli(
+        root.path(),
+        &["restore", snap["backup"].as_str().unwrap(), "copy", "test"],
+        None,
+    )
+    .unwrap();
+    let dir = root.path().join("copy");
+    let read = |key: &str| cli(&dir, &["inspect", key], None).unwrap()["wiki"][0].clone();
+    let migrated = read("camera-a");
+    assert_eq!(migrated["state"], "stale");
+    assert!(!migrated.to_string().contains("旧色"));
+    let id = migrated["id"].as_str().unwrap();
+    let mut update = json!({"pages":[{"id":id,"version":1,"title":"改訂版","sections":[{
+        "id":migrated["sections"][0]["id"],"version":1,"markdown":"機材の解説",
+        "sources":[{"id":change["new"]["id"],"version":1}]}]}]});
+    cli(&dir, &["wiki-edit"], Some(&update)).unwrap();
+    assert_eq!(read("camera-a")["id"], id);
+    assert_eq!(read(id)["sections"][0]["version"], 2);
+    assert!(cli(&dir, &["wiki-publish"], Some(&input)).is_err());
+    assert_eq!(read(id)["version"], 2);
+    update["pages"][0]["version"] = json!(2);
+    update["pages"][0]["sections"][0]["version"] = json!(2);
+    update["pages"][0]["sections"][0]["markdown"] = json!("再改訂");
+    cli(&dir, &["wiki-edit"], Some(&update)).unwrap();
+    assert_eq!(read(id)["version"], 3);
+    cli(
+        &dir,
+        &["wiki-edit"],
+        Some(&json!({"retire":[{"id":id,"version":3}]})),
+    )
+    .unwrap();
+    assert!(read(id).is_null());
+    assert_eq!(
+        cli(&dir, &["wiki-history", id], None).unwrap()["editions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn dreaming_example_tracks_section_revisions_across_pages_and_allows_link_cycles() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "local"], None).unwrap();
+    let dir = root.path().join("tree");
+    let cmd = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let skill = include_str!("../assets/irminsul-dreaming/SKILL.md");
+    let mut batch: Value = skill
+        .split("```json\n")
+        .skip(1)
+        .filter_map(|block| serde_json::from_str::<Value>(block.split_once("```")?.0).ok())
+        .find(|v| v["pages"].is_array())
+        .unwrap();
+    for s in batch["pages"][0]["sections"].as_array_mut().unwrap() {
+        let record = json!({"request_id":Uuid::new_v4(),"fact":{"text":s["markdown"],
+            "source":{"kind":"statement","reference":"試験用台帳"}}});
+        s["sources"][0]["id"] = cli(&dir, &["record"], Some(&record)).unwrap()["id"].clone();
+    }
+    let receipt = cli(&dir, &["wiki-edit"], Some(&batch)).unwrap();
+    assert_eq!(receipt["pages"].as_array().unwrap().len(), 2);
+    let a = batch["pages"][0]["id"].as_str().unwrap();
+    let b = batch["pages"][1]["id"].as_str().unwrap();
+    let read = |id: &str| cmd(&["inspect", id])["wiki"][0].clone();
+    assert_eq!(read(a)["backlinks"], json!([b]));
+    assert_eq!(read(b)["backlinks"], json!([a]));
+    assert_eq!(read(b)["state"], "current");
+    let mut primary = cmd(&["wiki-history", a])["editions"][0]["page"].clone();
+    primary["sections"][0]["markdown"] = json!("屋外用機種の確認事項を改訂");
+    cli(&dir, &["wiki-edit"], Some(&json!({"pages":[primary]}))).unwrap();
+    assert_eq!(read(b)["state"], "stale");
+    assert_eq!(read(a)["state"], "current");
+    assert_eq!(read(a)["sections"][1]["version"], 1);
+    assert_eq!(cmd(&["search", "防水等級"])["wiki"], json!([]));
+    let mut dependent = cmd(&["wiki-history", b])["editions"][0]["page"].clone();
+    dependent["sections"][0]["requires"][0]["version"] = json!(2);
+    cli(&dir, &["wiki-edit"], Some(&json!({"pages":[dependent]}))).unwrap();
+    assert_eq!(read(b)["state"], "current");
+    assert_eq!(cmd(&["search", "防水等級"])["wiki"][0]["id"], b);
+    assert_eq!(cmd(&["check", "--full"])["integrity"], "ok");
+}
+
+#[test]
+fn identify_groups_creates_and_assigns_atomically() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "local"], None).unwrap();
+    let dir = root.path().join("tree");
+    let run = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let edit = |v: &Value| cli(&dir, &["entity-edit"], Some(v));
+    let mut groups = vec![];
+    for i in 0..4 {
+        let mut refs = vec![];
+        for j in 0..if i == 3 { 2 } else { 1 } {
+            let saved = cli(&dir,&["record"],Some(&json!({"request_id":Uuid::new_v4(),
+                "mentions":[format!("試験機{i}")],"fact":{"text":format!("観測{i}-{j}"),"source":{"kind":"statement","reference":"台帳"}}}))).unwrap();
+            let r = run(&["inspect", saved["id"].as_str().unwrap()]);
+            refs.push(json!({"id":r["records"][0]["mentions"][0]["id"],"version":1}));
+        }
+        groups.push(
+            json!({"name":format!("機器{i}"),"aliases":[format!("別名{i}")],"mentions":refs}),
+        );
+    }
+    let batch = json!({"op":"identify","groups":groups});
+    let before = run(&["entity-index"]);
+    let mut bad = batch.clone();
+    bad["groups"][3]["mentions"][1]["version"] = json!(2);
+    assert_eq!(edit(&bad).unwrap_err(), "version_conflict");
+    assert_eq!(run(&["entity-index"]), before);
+    bad["groups"][3]["mentions"][1] = groups[0]["mentions"][0].clone();
+    assert_eq!(edit(&bad).unwrap_err(), "version_conflict");
+    assert_eq!(run(&["entity-index"]), before);
+    let created = edit(&batch).unwrap();
+    assert_eq!(created["entities"].as_array().unwrap().len(), 4);
+    assert_eq!(created["entities"][3]["assignments"][1]["version"], 2);
+    assert_eq!(
+        run(&["inspect", "別名3"])["records"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let after = run(&["entity-index"]);
+    assert_eq!(after["pending_memory_ids"], json!([]));
+    assert_eq!(edit(&batch).unwrap_err(), "version_conflict");
+    assert_eq!(run(&["entity-index"]), after);
+}

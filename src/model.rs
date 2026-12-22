@@ -123,7 +123,7 @@ pub struct Get {
     /// 一意に決まる対象から同じ時点の関係を両方向に何段辿るか（1〜3、既定1）。履歴と併用不可。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub depth: Option<u8>,
-    /// 記録 UUID、対象 UUID、対象名、従来のトピック、別名。対象が曖昧なら候補の UUID で再取得する。
+    /// 記録・対象・Wiki ページ・節の UUID、対象名、従来のトピック、別名。対象が曖昧なら候補の UUID で再取得する。
     pub key: String,
     /// この時点で有効な状態と、この瞬間の出来事を調べる。
     pub at: Option<DateTime<Utc>>,

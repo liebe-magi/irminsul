@@ -23,16 +23,25 @@ pub fn publish_dependencies(dir: &Path) {
     };
     let ids = ["gallery", "worker", "storage"]
         .map(|name| local("entity-edit", json!({"op":"create","name":name})));
+    let mut sections = vec![];
     for pair in ids.windows(2) {
         let id = local(
             "record",
             json!({"request_id":Uuid::new_v4(),"entity_ids":pair,
             "valid_from":"2025-01-01T00:00:00Z","fact":{"text":"架空の依存関係","source":{"kind":"statement","reference":"接続試験"}}}),
         );
-        local(
+        let relation = local(
             "relation-edit",
             json!({"op":"create","relation":{"from":pair[0],"to":pair[1],"kind":"depends_on",
             "basis":"stated","sources":[{"id":id,"version":1}]}}),
         );
+        sections.push(
+            json!({"version":0,"markdown":format!("接続手順{}",sections.len()+1),
+            "relations":[{"id":relation,"version":1}],"entities":pair}),
+        );
     }
+    local(
+        "wiki-edit",
+        json!({"pages":[{"version":0,"title":"依存一覧","sections":sections}]}),
+    );
 }

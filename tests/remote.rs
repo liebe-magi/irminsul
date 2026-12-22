@@ -282,6 +282,13 @@ fn remote_inspect_traverses_the_same_graph_at_the_requested_time() {
     ]);
     assert_eq!(result["relations"][1]["to_name"], "storage");
     assert_eq!(result["relations"][1]["hop"], 2);
+    assert!(result.get("wiki").is_none());
+    let current = run(&["search", "依存一覧"]);
+    let page = &current["wiki"][0];
+    assert_eq!(
+        run(&["inspect", page["sections"][0]["id"].as_str().unwrap()])["wiki"][0],
+        *page
+    );
     assert_eq!(
         run(&[
             "inspect",

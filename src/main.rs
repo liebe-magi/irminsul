@@ -142,7 +142,7 @@ impl Akasha {
     }
 
     #[tool(
-        description = "記録・対象のUUID、スラッグ、別名から原文と出典を取得する。対象が一意なら同時点の関係を両方向にdepth段返す。通常は関連Wikiと未反映の記録も返す。pending_sourcesは新版未確認。history=trueで訂正経緯を確認する。",
+        description = "記録・対象・Wikiページ・節のUUID、スラッグ、別名から原文と出典を取得する。対象が一意なら同時点の関係を両方向にdepth段返す。通常は関連Wikiの有効な節とリンク・被リンク、未反映記録も返す。pending_sourcesは新版未確認。history=trueで訂正経緯を確認する。",
         annotations(
             read_only_hint = true,
             destructive_hint = false,

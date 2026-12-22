@@ -1,4 +1,5 @@
 //! MCP とローカル CLI で共有する記憶操作。
+pub mod articles;
 pub mod dreaming;
 pub mod entities;
 pub mod model;

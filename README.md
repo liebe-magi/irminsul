@@ -8,7 +8,7 @@
 
 Irminsul is a persistent source of truth shared across multiple AI agents and clients (Codex, Claude Code, Antigravity, T3 Code, etc.) for a single user. Implemented in Rust and SQLite, it runs locally as an **MCP server** and **CLI**.
 
-> **Status**: v0.4.0 (schema v7). Ready for local personal use (remote exposure and automatic conversation ingestion are not yet in scope). Dual-licensed under `MIT OR Apache-2.0`.
+> **Status**: v0.4.0 (schema v8). Ready for local personal use (remote exposure and automatic conversation ingestion are not yet in scope). Dual-licensed under `MIT OR Apache-2.0`.
 >
 > **Language note**: Design documents (`docs/`), bundled Skills, and generated workspace templates are currently written in Japanese. Modern LLMs handle them directly; English localization is left for future work.
 
@@ -184,6 +184,7 @@ Omit `--dir <data-directory>` to operate on the current working directory.
 | `irminsul changes --since-last-dream` / `finish-dream <after> <through>` | Fetch unreviewed changes since the last Dreaming run and advance the watermark |
 | `irminsul dream-lock [--ttl <s> \| --renew <token>]` / `dream-unlock` | Acquire, extend, or release the cooperative Dreaming lock |
 | `irminsul source-register` / `source-index` / `source-read` / `source-finish` | Register, verify, read, and mark reviewed Markdown editions under `sources/` |
+| `irminsul wiki-edit` / `wiki-history <page-id>` | Publish [linked pages and versioned sections](docs/runtime.md#wiki-と未反映の記憶) in one batch or review local edits. Use `inspect` with a page or section UUID to follow links and backlinks. |
 | `irminsul wiki-index` / `wiki-publish` / `wiki-unpublish` | List, publish (JSON via stdin), or unpublish grounded Wiki pages |
 | `irminsul relation-index` / `relation-edit` | Review or edit [evidence-backed relations](docs/runtime.md#対象間の関係) locally. Use `inspect <entity-id> --depth 2` or MCP `memory_get` with `depth` to follow them in either direction. |
 | `irminsul entity-index` / `entity-edit` | List entities and unresolved records, or [identify, rename, merge and unmerge entities](docs/runtime.md#対象の同定) locally via JSON on stdin |

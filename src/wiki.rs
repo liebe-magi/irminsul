@@ -1,5 +1,5 @@
 //! Dreaming が確認したページと、現在の根拠との差分を同じスナップショットで読む。
-use crate::store::{Error, Result, check, normalize, pending_sources, read_records, timestamp};
+use crate::store::{Error, Result, check, normalize, timestamp};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
@@ -100,6 +100,9 @@ pub fn publish(db: &mut Connection, actor: &str, page: Page) -> Result<Value> {
     if !primary {
         return Err(Error::Invalid);
     }
+    if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? >= 8 {
+        crate::articles::legacy(&tx, &topic)?;
+    }
     tx.commit()?;
     Ok(json!({"topic":topic,"published_at":now,"sources":ids.len()}))
 }
@@ -107,69 +110,36 @@ pub fn publish(db: &mut Connection, actor: &str, page: Page) -> Result<Value> {
 pub fn unpublish(db: &Connection, topic: &str) -> Result<Value> {
     let topic = normalize(topic);
     check(&topic)?;
-    let removed = db.execute("DELETE FROM wiki_pages WHERE topic=?1", [&topic])?;
+    let tx = db.unchecked_transaction()?;
+    if tx
+        .prepare("SELECT 1 FROM article_heads WHERE topic=?1 AND NOT legacy")?
+        .exists([&topic])?
+    {
+        return Err(Error::Conflict);
+    }
+    if tx
+        .prepare(
+            "SELECT 1 FROM article_keys k JOIN article_heads h ON k.target=h.id
+        WHERE h.topic=?1 AND k.kind='link'",
+        )?
+        .exists([&topic])?
+    {
+        return Err(Error::Conflict);
+    }
+    let removed = tx.execute("DELETE FROM wiki_pages WHERE topic=?1", [&topic])?;
+    tx.execute("DELETE FROM article_heads WHERE topic=?1", [&topic])?;
+    tx.commit()?;
     Ok(json!({"topic":topic,"removed":removed}))
 }
 
-// Dreaming の完了位置に関係なく、引用されていない現行記録を毎回補う。
-// 古いページは全文を伏せ、当該トピックの現行記録をすべて返す。
-fn unreflected(db: &Connection, topic: &str, now: &str, stale: bool) -> Result<Vec<Value>> {
-    let mut stmt = db.prepare_cached(
-        "SELECT id,topic,fact,valid_from,valid_until,recorded_at,recorded_by,version,
-                withdrawn,previous_id,revisions FROM memories m
-         WHERE topic=?1 AND NOT withdrawn AND (valid_from IS NULL OR valid_from<=?2)
-         AND (valid_until IS NULL OR ?2<valid_until)
-         AND (?3 OR NOT EXISTS (SELECT 1 FROM wiki_sources s WHERE s.topic=?1 AND s.memory_id=m.id))
-         ORDER BY recorded_at, rowid",
-    )?;
-    read_records(db, stmt.query(params![topic, now, stale])?, now, false)
-}
-
-fn mark_pending_sources(db: &Connection, topic: &str, page: &mut Value) -> Result<()> {
-    let updates = pending_sources(db, None, Some(topic))?;
-    if !updates.is_empty() {
-        page["state"] = json!("pending_review");
-        page["pending_sources"] = json!(updates);
-    }
-    Ok(())
-}
-
 pub fn index(db: &Connection) -> Result<Value> {
-    let now = timestamp(Utc::now());
-    let mut stmt = db.prepare(
-        "WITH topics AS (SELECT DISTINCT topic FROM memories WHERE topic<>'')
-         SELECT t.topic, substr(p.markdown,1,instr(p.markdown||char(10),char(10))-1),
-                EXISTS (SELECT 1 FROM wiki_dependencies d
-                        WHERE d.topic=t.topic AND (d.invalid OR d.expires_at<=?1)),
-                EXISTS (SELECT 1 FROM memories m WHERE m.topic=t.topic AND NOT withdrawn
-                 AND (valid_from IS NULL OR valid_from<=?1) AND (valid_until IS NULL OR valid_until>?1)
-                 AND NOT EXISTS (SELECT 1 FROM wiki_sources s WHERE s.topic=t.topic AND s.memory_id=m.id))
-         FROM topics t LEFT JOIN wiki_pages p ON p.topic=t.topic ORDER BY t.topic"
-    )?;
-    let mut rows = stmt.query([now])?;
-    let mut pages = Vec::new();
-    while let Some(row) = rows.next()? {
-        let topic: String = row.get(0)?;
-        let heading: Option<String> = row.get(1)?;
-        let stale: bool = row.get(2)?;
-        let pending: bool = row.get(3)?;
-        let state = match (&heading, stale, pending) {
-            (None, _, false) => continue,
-            (None, _, true) => "missing",
-            (_, true, _) => "stale",
-            (_, _, false) => "current",
-            _ => "partial",
-        };
-        let title = heading
-            .as_deref()
-            .filter(|_| !stale)
-            .and_then(|s| s.trim_end().strip_prefix("# "));
-        let mut page = json!({"topic":topic,"title":title,"state":state});
-        if !stale && heading.is_some() {
-            mark_pending_sources(db, &topic, &mut page)?;
-        }
-        pages.push(page);
-    }
+    let tx = if db.is_autocommit() {
+        Some(db.unchecked_transaction()?)
+    } else {
+        None
+    };
+    let pages = crate::articles::render(db, &timestamp(Utc::now()), None)?;
+    drop(tx);
     Ok(json!({"pages":pages}))
 }
 
@@ -180,81 +150,7 @@ pub(crate) fn lookup(
     records: &[Value],
     now: &str,
 ) -> Result<Vec<Value>> {
-    let mut direct: HashSet<_> = records.iter().filter_map(|r| r["topic"].as_str()).collect();
-    direct.insert(key);
-    let mut topics: Vec<_> = direct.iter().map(|s| s.to_string()).collect();
-    if !exact {
-        let (sql, needle) = if key.chars().count() < 3 {
-            (
-                "SELECT topic FROM wiki_pages WHERE instr(searchable,?1)",
-                key.to_owned(),
-            )
-        } else {
-            (
-                "SELECT topic FROM wiki_pages WHERE rowid IN
-              (SELECT rowid FROM wiki_fulltext WHERE wiki_fulltext MATCH ?1)",
-                format!("\"{}\"", key.replace('"', "\"\"")),
-            )
-        };
-        let mut matches = db.prepare_cached(sql)?;
-        for matched in matches.query_map([needle], |r| r.get::<_, String>(0))? {
-            topics.push(matched?);
-        }
-    }
-    let mut stmt = db.prepare_cached(
-        "SELECT topic,markdown,questions,published_at,published_by
-         FROM wiki_pages WHERE topic IN (SELECT value FROM json_each(?1)) ORDER BY topic",
-    )?;
-    let mut rows = stmt.query([serde_json::to_string(&topics)?])?;
-    let mut deps = db.prepare_cached(
-        "SELECT memory_id,version,current_version,withdrawn,valid_until,
-                coalesce(invalid OR expires_at<=?2,0)
-         FROM wiki_dependencies WHERE topic=?1 ORDER BY memory_id",
-    )?;
-    let mut pages = Vec::new();
-    while let Some(row) = rows.next()? {
-        let topic: String = row.get(0)?;
-        let mut sources = Vec::new();
-        let mut invalid = Vec::new();
-        let mut refs = deps.query(params![topic, now])?;
-        while let Some(r) = refs.next()? {
-            let mut citation = json!({"id":r.get::<_,String>(0)?,"version":r.get::<_,i64>(1)?});
-            if r.get::<_, bool>(5)? {
-                citation["current_version"] = json!(r.get::<_, i64>(2)?);
-                citation["withdrawn"] = json!(r.get::<_, bool>(3)?);
-                citation["valid_until"] = json!(r.get::<_, Option<String>>(4)?);
-                invalid.push(citation);
-            } else {
-                sources.push(citation);
-            }
-        }
-        let stale = !invalid.is_empty();
-        // 古い本文だけが検索語に一致した場合は、ヒット自体を取り消す。
-        if stale && !direct.contains(topic.as_str()) {
-            continue;
-        }
-        let pending = unreflected(db, &topic, now, stale)?;
-        let state = if stale {
-            "stale"
-        } else if pending.is_empty() {
-            "current"
-        } else {
-            "partial"
-        };
-        let mut page = json!({"topic":topic,"state":state,"unreflected":pending});
-        if stale {
-            page["invalidated"] = json!(invalid);
-        } else {
-            mark_pending_sources(db, &topic, &mut page)?;
-            page["sources"] = json!(sources);
-            page["markdown"] = json!(row.get::<_, String>(1)?);
-            page["questions"] = serde_json::from_str(&row.get::<_, String>(2)?)?;
-            page["published_at"] = json!(row.get::<_, String>(3)?);
-            page["published_by"] = json!(row.get::<_, String>(4)?);
-        }
-        pages.push(page);
-    }
-    Ok(pages)
+    crate::articles::render(db, now, Some((key, exact, records)))
 }
 
 #[cfg(test)]

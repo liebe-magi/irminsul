@@ -31,6 +31,8 @@ irminsul [--dir <data-directory>] <command>    Default: working directory
   source-read <id> <version>                    Read verified Markdown
   source-finish <id> <version>                  Mark a verified version reviewed
   source-relocate <id> <version> <key>          Update location after moving a file
+  wiki-edit                                     Publish a batch of pages and sections from stdin
+  wiki-history <page-id>                        Read local editorial history, including old text
   wiki-index                                    List topics and page freshness
   wiki-publish                                  Read one Wiki page as JSON from stdin
   wiki-unpublish <topic>                        Remove only the published page
@@ -70,6 +72,8 @@ pub fn is_command(arg: &str) -> bool {
             | "source-read"
             | "source-finish"
             | "source-relocate"
+            | "wiki-edit"
+            | "wiki-history"
             | "wiki-index"
             | "wiki-publish"
             | "wiki-unpublish"
@@ -204,7 +208,7 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
     };
     let writable = matches!(
         args,
-        ["record" | "correct" | "wiki-publish" | "entity-edit" | "relation-edit"]
+        ["record" | "correct" | "wiki-publish" | "wiki-edit" | "entity-edit" | "relation-edit"]
             | ["wiki-unpublish" | "source-register", _]
             | [
                 "finish-dream" | "source-finish" | "topic-rename" | "alias-remove",
@@ -288,6 +292,12 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
             local_actor(&dir)?;
             sources::relocate(&mut db, &dir, id, version.parse()?, key)?
         }
+        ["wiki-edit"] => irminsul::articles::edit(
+            &mut db,
+            &local_actor(&dir)?,
+            serde_json::from_reader(io::stdin().lock())?,
+        )?,
+        ["wiki-history", id] => irminsul::articles::history(&db, id.parse()?)?,
         ["wiki-index"] => wiki::index(&db)?,
         ["wiki-unpublish", topic] => {
             local_actor(&dir)?;

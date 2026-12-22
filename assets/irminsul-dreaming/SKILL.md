@@ -108,8 +108,25 @@ description: Irminsul のデータディレクトリで Dreaming を実行する
 ## 対象を同定する（スキーマ 6 以降）
 
 1. `irminsul entity-index` の `entities` と `pending_memory_ids` を見る。差分確認済みの旧記録も含む。`inspect <記録ID>` の `mentions` と原文・出典を照合する。未分類は正常な状態。全件に対象や Wiki を作る必要はない。
-2. 名前だけで決めず、別名や型番・時期で絞り、`inspect <対象UUID>` で確認する。根拠が弱ければ保留する。新規対象が必要なときだけ `create` する。
-3. 次の各行は `irminsul entity-edit` の標準入力に一件ずつ渡す例。言及があれば `assign` に言及 ID とその版を使う。言及がない記録には `link` に記録 ID とその版を使う。ID と版は実際に読み取ったものに差し替える。
+2. 名前だけで決めず、別名や型番・時期で絞り、`inspect <対象UUID>` で確認する。根拠が弱ければ保留する。既存の対象がないと確認した場合だけ新規作成する。
+3. 新規対象と未同定の言及が揃ったら、対象ごとにまとめて次の JSON を一度に `irminsul entity-edit` へ渡す。例は2対象・3言及。各 `id` と `version` は `inspect` で確認した言及のものに差し替える。応答の `entities` は入力順。各対象の ID と `assignments` を確認する。重複、同定済み、記録の撤回、版の競合などがあれば全件取り消されるので再照合する。
+
+```json
+{
+  "op": "identify",
+  "groups": [
+    {"name": "試験機 A", "aliases": ["北棟の試験機"], "mentions": [
+      {"id": "00000000-0000-4000-8000-000000000001", "version": 1},
+      {"id": "00000000-0000-4000-8000-000000000002", "version": 1}
+    ]},
+    {"name": "試験機 B", "mentions": [
+      {"id": "00000000-0000-4000-8000-000000000003", "version": 1}
+    ]}
+  ]
+}
+```
+
+4. 次の各行は `irminsul entity-edit` の標準入力に一件ずつ渡す例。言及があれば `assign` に言及 ID とその版を使う。言及がない記録には `link` に記録 ID とその版を使う。ID と版は実際に読み取ったものに差し替える。
 
 ```text
 {"op":"create","name":"試験機 A","aliases":["北棟の試験機"]}
@@ -142,11 +159,49 @@ description: Irminsul のデータディレクトリで Dreaming を実行する
 
 3. 計画なら `basis` は `planned`。推論は `inference` とし、`relation.reason` に判断理由を書く。前提となる申告・資料・観測を直接引用する。根拠の期間の共通部分が関係の期間になる。開始不明の記録に開始時刻を補わない。
 4. 移設時は `change` で前後を分ける。切替時刻の訂正は後続記録に `correct` の `revision.retime` を使い、`at`、直前の記録の `previous_id` と `previous_version`、`source` を渡す。両方の版が進む。失効した関係は本文・言及も再確認し、上の例の `op` を `replace` に変え、最上位に関係の `id` と `version` を追加して全体を再指定する。旧稼働先の関係と新しい稼働先の関係は別 ID で残す。
-5. 関係自体が誤りなら `{"op":"retract","id":"<関係UUID>","version":1,"reason":"対象の取り違え"}`。原記録は変わらない。応答消失・競合時には一覧を再取得する。`irminsul inspect <対象UUID> --at <RFC3339> --depth 2` で切替の前後を両方向から確かめる。計画は `plans` に分かれる。関係の変更だけでは既存の Wiki は失効しないため、影響する説明も点検する。
+5. 関係自体が誤りなら `{"op":"retract","id":"<関係UUID>","version":1,"reason":"対象の取り違え"}`。原記録は変わらない。応答消失・競合時には一覧を再取得する。`irminsul inspect <対象UUID> --at <RFC3339> --depth 2` で切替の前後を両方向から確かめる。計画は `plans` に分かれる。関係を引用した節は版の変更で失効する。原記録だけを引用している説明への影響も点検する。
 
 ## Wiki の反映
 
-現行 Wiki はトピック単位。未分類の記録だけでページを作れないため、ページ作成のために同じ事実を再登録しない。
+### ページと節を公開する
+
+スキーマ 8 では問いごとにページを作り、独立して更新できる説明を節に分ける。未分類の記録や別トピックの記録をそのまま引用できる。`wiki-index` と `inspect <ページUUID>` で既存の説明を探す。以下は二つのページを `irminsul wiki-edit` の標準入力に一括で渡す例。新規ページ・節の UUID は新しく作り、引用 ID と版は実際に確認した値に差し替える。
+
+```json
+{
+  "pages": [
+    {
+      "id": "d590c383-68b0-4e5e-b94e-769be11d8057", "version": 0,
+      "title": "試験機の比較",
+      "sections": [
+        {"id": "33d4df44-2969-4d28-b31d-e114f871b12a", "version": 0,
+         "markdown": "一号機は屋外用。", "sources": [{"id": "f6dc3f28-5837-46cd-a01d-89ddbbb4790f", "version": 1}]},
+        {"version": 0, "markdown": "二号機は屋内用。",
+         "sources": [{"id": "f5491a4e-58c4-4454-87ed-b9ceb2913a2c", "version": 1}]}
+      ],
+      "links": ["497467fb-55fa-4029-a54c-72319cd92f46"]
+    },
+    {
+      "id": "497467fb-55fa-4029-a54c-72319cd92f46", "version": 0,
+      "title": "屋外試験の準備",
+      "sections": [
+        {"version": 0, "markdown": "屋外用の一号機を候補とする。", "questions": ["防水等級は未確認"],
+         "requires": [{"id": "33d4df44-2969-4d28-b31d-e114f871b12a", "version": 1}]}
+      ],
+      "links": ["d590c383-68b0-4e5e-b94e-769be11d8057"]
+    }
+  ]
+}
+```
+
+- 既存ページは `wiki-history <ページUUID>` の最新版の `page` と公開中の版を照合し、変更するページ全体を渡す。履歴には失効した説明や取り下げたページも残るので再公開前に原文を確認する。ページ・節は読んだ ID と版、新規は版 0。応答消失や版競合時は再取得する。
+- `sources` は記録、`relations` は関係、`requires` は前提節の確定後の ID と版。根拠の循環は禁止。対象の概要や比較には各節の `entities` に引用元の `mentions[].entity_id` を列挙する。過去の観測や終了した状態の節には `historical: true` を付ける。新しい根拠を審査せず版だけを更新しない。
+- `links` は閲覧用。目次にはリンクだけを置ける。分割・統合時は同一バッチで節 ID を保って移動し、旧ページには `sections` と `links` の代わりに `redirects` で移動先ページ UUID の配列を指定する。`inspect` の `redirect_targets` で移動先の ID と公開可能なタイトルを確認する。取り下げは最上位の `retire` にページ ID と版を並べ、被リンクも同時に外す。
+- `inspect` で節の移動先・`backlinks`・`invalidated`・`unreflected` を確認する。他ページの前提節が変わった場合も、影響を受ける結論を点検する。
+
+### 旧トピック形式を維持する場合
+
+旧形式のままのページに限る。新形式へ移す場合はページと節の UUID を引き継いで `wiki-edit` を使う。
 
 1. `irminsul inspect <topic>` を読み直し、`wiki/` の Markdown に現在の説明と根拠をまとめる。先頭の `# 見出し` が索引に載る。保留事項は原資料と照合し、両方の主張と未解決の理由を本文に示す。
 2. `irminsul wiki-publish` の標準入力に次の形式の JSON を1件渡す。`markdown` は作業ファイルの内容。`sources` には実際に反映した記録だけを1回ずつ列挙し、対象トピックの記録を最低1件含める。未解決なら両方を引用し、`questions` にも何が食い違うか書く。登録はページ全体の置換なので、既存の未解決事項を落とさず、競合上書きを防ぐため `expected_published_at`（未登録なら `""`、既存ページの更新なら直前に `inspect` で確認した `published_at`）を必ず指定する。

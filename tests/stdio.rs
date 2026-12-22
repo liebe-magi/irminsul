@@ -906,6 +906,14 @@ fn mcp_reads_locally_published_relations_and_invalidates_them_on_correction() {
     let edges = &response["structuredContent"]["relations"];
     assert_eq!(edges[0]["to_name"], "storage");
     assert_eq!(edges[1]["from_name"], "gallery");
+    let result = client.request(
+        5,
+        "tools/call",
+        json!({"name":"memory_search","arguments":{"query":"接続手順2"}}),
+    );
+    let page = &result["structuredContent"]["wiki"][0];
+    assert_eq!(page["sections"].as_array().unwrap().len(), 2);
+    assert!(response["structuredContent"].get("wiki").is_none());
     let citation = &edges[0]["sources"][0];
     let corrected = client.request(
         3,
@@ -919,6 +927,23 @@ fn mcp_reads_locally_published_relations_and_invalidates_them_on_correction() {
     assert_eq!(
         client.request(4, "tools/call", call)["structuredContent"]["relations"],
         json!([])
+    );
+    let left = client.request(
+        6,
+        "tools/call",
+        json!({"name":"memory_get","arguments":{"key":page["id"]}}),
+    );
+    assert_eq!(
+        left["structuredContent"]["wiki"][0]["markdown"],
+        "接続手順1"
+    );
+    assert!(!left.to_string().contains("接続手順2"));
+    assert!(
+        left["structuredContent"]["wiki"][0]["unreflected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == corrected["structuredContent"]["new"]["id"])
     );
     client.close();
 }

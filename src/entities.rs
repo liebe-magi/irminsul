@@ -7,8 +7,27 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Identification {
+    name: String,
+    #[serde(default)]
+    aliases: Vec<String>,
+    mentions: Vec<MentionRef>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MentionRef {
+    id: Uuid,
+    version: i64,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
+    Identify {
+        groups: Vec<Identification>,
+    },
     Create {
         name: String,
         #[serde(default)]
@@ -113,23 +132,64 @@ pub fn edit(db: &mut Connection, actor: &str, edit: Edit) -> Result<Value> {
             mention_id,
             version,
         } => assign(&tx, actor, &mention_id.to_string(), version, None)?,
-        other => edit_entity(&tx, actor, other)?,
+        Edit::Identify { groups } => identify(&tx, actor, groups)?,
+        other => {
+            let (id, version) = edit_entity(&tx, actor, other)?;
+            json!({"id":id,"version":version})
+        }
     };
     tx.commit()?;
     Ok(result)
 }
 
-fn edit_entity(db: &Connection, actor: &str, edit: Edit) -> Result<Value> {
+fn identify(db: &Connection, actor: &str, groups: Vec<Identification>) -> Result<Value> {
+    if groups.is_empty() {
+        return Err(Error::Invalid);
+    }
+    // 訂正・撤回済みの記録や、別の作業者が同定した言及には割り当てない。
+    let mut pending = db.prepare(
+        "SELECT 1 FROM current_mentions c JOIN memories m ON m.id=c.memory_id
+         WHERE c.id=?1 AND c.entity_id IS NULL AND NOT m.withdrawn",
+    )?;
+    let mut created = Vec::new();
+    for Identification {
+        name,
+        aliases,
+        mentions,
+    } in groups
+    {
+        if mentions.is_empty() {
+            return Err(Error::Invalid);
+        }
+        let (id, version) = edit_entity(db, actor, Edit::Create { name, aliases })?;
+        let mut assignments = Vec::new();
+        for mention in mentions {
+            let key = mention.id.to_string();
+            if mention.version < 1 {
+                return Err(Error::Invalid);
+            }
+            if !pending.exists([&key])? {
+                return Err(Error::Conflict);
+            }
+            assignments.push(assign(db, actor, &key, mention.version, Some(id))?);
+        }
+        created.push(json!({"id":id,"version":version,"assignments":assignments}));
+    }
+    Ok(json!({"entities":created}))
+}
+
+fn edit_entity(db: &Connection, actor: &str, edit: Edit) -> Result<(Uuid, i64)> {
     use Edit::*;
-    let (id, version) = match &edit {
-        Create { .. } => (Uuid::new_v4().to_string(), 0),
+    let (uuid, version) = match &edit {
+        Create { .. } => (Uuid::new_v4(), 0),
         Rename { id, version, .. }
         | AliasAdd { id, version, .. }
         | AliasRemove { id, version, .. }
         | Merge { id, version, .. }
-        | Unmerge { id, version, .. } => (id.to_string(), *version),
+        | Unmerge { id, version, .. } => (*id, *version),
         _ => unreachable!(),
     };
+    let id = uuid.to_string();
     if !matches!(edit, Create { .. })
         && db.execute(
             "UPDATE entities SET version=version+1 WHERE id=?1 AND version=?2",
@@ -225,7 +285,7 @@ fn edit_entity(db: &Connection, actor: &str, edit: Edit) -> Result<Value> {
             timestamp(Utc::now())
         ],
     )?;
-    Ok(json!({"id":id,"version":version+1}))
+    Ok((uuid, version + 1))
 }
 
 pub(crate) fn attach(

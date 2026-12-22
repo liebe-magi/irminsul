@@ -38,7 +38,7 @@ pub enum Error {
 }
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
-pub const SCHEMA: i64 = 7;
+pub const SCHEMA: i64 = 8;
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// DB ヘッダを書き換えずに接続オプション（待機時間と外部キー制約）だけを設定する。
@@ -97,6 +97,9 @@ pub fn migrate(db: &mut Connection) -> Result<()> {
     }
     if version < 7 {
         tx.execute_batch(include_str!("relations.sql"))?;
+    }
+    if version < 8 {
+        crate::articles::migrate(&tx)?;
     }
     tx.commit()?;
     enable_wal(db)?;
@@ -305,7 +308,7 @@ fn wiki_claim_hash(salt: &[u8], topic: &str, searchable: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn wiki_markdown_hash(salt: &[u8], topic: &str, normalized_markdown: &str) -> String {
+pub(crate) fn wiki_markdown_hash(salt: &[u8], topic: &str, normalized_markdown: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(salt);
     hasher.update(b"\0wiki_md\0");
@@ -600,6 +603,10 @@ pub fn rename_topic(db: &mut Connection, old: &str, new: &str) -> Result<Value> 
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
+    let renamed = tx.execute(
+        "UPDATE article_heads SET topic=?1 WHERE topic=?2",
+        params![new, old],
+    )?;
     let wiki_moved =
         if let Some((markdown, questions, searchable, published_at, published_by)) = wiki {
             let sources = {
@@ -631,7 +638,7 @@ pub fn rename_topic(db: &mut Connection, old: &str, new: &str) -> Result<Value> 
         "old_topic": old,
         "new_topic": new,
         "records": records,
-        "wiki_moved": wiki_moved,
+        "wiki_moved": wiki_moved || renamed>0,
         "alias_kept": if alias_kept { Value::String(old) } else { Value::Null }
     });
     if !ambiguous_aliases.is_empty() {
@@ -760,6 +767,7 @@ pub fn forget(
         }
     }
 
+    let affected = crate::articles::forget(&tx, &target_ids, &removed_relations, None)?;
     // 影響を受ける dream_runs を列挙する。
     let affected_runs: Vec<(i64, String, String)> = {
         let mut stmt = tx.prepare(
@@ -784,6 +792,7 @@ pub fn forget(
             "target_ids": target_ids,
             "removed_entities": removed_entities,
             "removed_relations": removed_relations,
+            "affected_wiki": affected,
             "remaining_chain_records": remaining_chain_records,
             "unpublished_wiki_topics": unpublished_wiki,
             "affected_dream_runs": affected_seqs,
@@ -797,6 +806,12 @@ pub fn forget(
         Some(existing) => existing,
         None => ensure_claim_salt(&tx)?,
     };
+    crate::articles::forget(
+        &tx,
+        &target_ids,
+        &removed_relations,
+        Some((&salt, &now, actor)),
+    )?;
     // 生存レコードの引用が混ざる Wiki も本文混入防止のためページごと取り下げ、
     // 全体および markdown 単体のハッシュを forgotten_claims へ残す（ON DELETE CASCADE で wiki_sources も除去）。
     for topic in &unpublished_wiki {
@@ -986,6 +1001,7 @@ pub fn forget(
         "forgotten_ids": target_ids,
         "removed_entities": removed_entities,
         "removed_relations": removed_relations,
+            "affected_wiki": affected,
         "remaining_chain_records": remaining_chain_records,
         "unpublished_wiki_topics": unpublished_wiki,
         "adjusted_dream_runs": adjusted_dream_runs,
