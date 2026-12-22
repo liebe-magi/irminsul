@@ -156,7 +156,7 @@ impl Akasha {
     }
 
     #[tool(
-        description = "記録・対象・Wikiページ・節のUUID、スラッグ、別名から原文と出典を取得する。通常取得のreferenceで参照先を確認し、inactiveはcurrent_idsを再取得、ambiguousは候補を区別。ページ・節はevidenceで引用原文を確認（at・history不可）。depthは一意の対象のみ。通常は関連Wikiの有効な節とリンク・被リンク、未反映記録も返す。pending_sourcesは新版未確認。history=trueで訂正経緯を確認する。",
+        description = "記録・対象・Wikiページ・節のUUID、スラッグ、別名から原文と出典を取得する。通常取得のreferenceで参照先を確認し、inactiveはcurrent_idsを再取得、ambiguousは候補を区別。ページ・節のUUIDは通常取得専用。evidenceで引用原文を確認。時点・履歴を指定する照会ではWikiを省く。depthは一意の対象のみ。通常は関連Wikiの有効な節とリンク・被リンク、未反映記録も返す。pending_sourcesは新版未確認。history=trueで訂正経緯を確認する。",
         annotations(
             read_only_hint = true,
             destructive_hint = false,

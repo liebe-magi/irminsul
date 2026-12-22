@@ -55,17 +55,17 @@ Paimon の有無で返す記録や Wiki の扱いは変わらない。連携試�
 
 `state: resolved` は参照が解決できたことだけを示す。記録の有効時点、ページと節の状態、推論、未反映記録、未解決の問いを別々に確認する。同名の対象や旧分類が重なる `ambiguous` では `entities` と `reference.topics` を区別する。従来のトピック一致分が `records` に返っても全候補に共通する事実としない。`not_found` は未知・忘却済み・廃止済みの区別をしない。接続エラーとは区別し、古い作業メモから復元しない。
 
-ページ・節を直接取得すると、同じ読み取りトランザクションで `evidence` に原記録を付ける。ページは有効な全節、節はその節だけを起点に関係・前提節も含む根拠を辿り、引用版と一致して通常取得可能な記録を ID・版ごとに一度返す。終了した期間の原文が必要なら引用 ID で適切な時点を指定する。別の節が有効でも指定した節が失効していれば `evidence` は空。転送先を自動選択しない。
+ページ・節を直接取得すると、同じ読み取りトランザクションで `evidence` に原記録を付ける。ページは有効な全節、節はその節だけを起点に関係・前提節も含む根拠を辿り、引用版と一致して通常取得可能な記録を ID・版ごとに一度返す。終了した期間の原文が必要なら引用 ID で適切な時点を指定する。別の節が有効でも指定した節が失効していれば `evidence` は空。単件取得では移転先の候補を返す。
 
-例として、索引で確認した節 UUID を `memory_get` の `{"key":"<節UUID>"}` か `irminsul remote inspect '<節UUID>'` に渡す。`reference.page_id` で所属ページを選び、節 ID と版、`evidence[].fact.source`、時点、`questions` と `unreflected` を確認する。ページ・節に `at` や `history` を付けると `wiki_requires_current_lookup`、一意の対象以外に `depth` を付けると `depth_requires_unique_entity` になる。該当する原記録や対象を選んで再照会する。
+例として、索引で確認した節 UUID を `memory_get` の `{"key":"<節UUID>"}` か `irminsul remote inspect '<節UUID>'` に渡す。`reference.page_id` で所属ページを選び、節 ID と版、`evidence[].fact.source`、時点、`questions` と `unreflected` を確認する。ページ・節の UUID に `at` や `history` を付けると `wiki_requires_current_lookup`、一意の対象以外に `depth` を付けると `depth_requires_unique_entity` になる。該当する原記録や対象を選んで再照会する。
 
 ### 既知の参照の一括取得
 
-MCP の `memory_get_many` に `{"keys":["camera-a","trip-kit"]}` を渡す。JSON API では `{"operation":"get_many","arguments":{"keys":["camera-a","trip-kit"]}}`、CLI では `irminsul inspect-many camera-a trip-kit` または `irminsul remote inspect-many camera-a trip-kit`。対応前のサーバーでは単件取得を使う。
+MCP の `memory_get_many` に `{"keys":["camera-a","trip-kit"]}` を渡す。JSON API では `{"operation":"get_many","arguments":{"keys":["camera-a","trip-kit"]}}`、CLI では `irminsul inspect-many camera-a trip-kit` または `irminsul remote inspect-many camera-a trip-kit`。MCP のツール一覧に `memory_get_many` がなければ `memory_get` を使う。JSON API・リモート CLI では配備先が `get_many` をサポートするか確認し、未対応なら `get`・`remote inspect` を使う。
 
 - 入力は重複を含めて1〜16件。空白だけのキーや範囲外の件数は全体を拒否する。通常取得専用で、時点・履歴・探索段数を指定する場合は単件取得を使う。
 - 一つの読み取りトランザクションと判定時刻 `as_of` を共有する。`results` は正規化した `key` の初出順に各1件、続いて自動取得分を返す。各項目の `reference` は単件と同じ。未知・忘却済みはともに `not_found` で他のキーに影響しない。
-- `inactive` の現行 ID または `redirect` の移転先が一つなら `next_key` で次の結果を示す。既出キーは再利用し、入力込み64件に達して未取得なら `follow_limit: true` を付ける。複数候補は自動選択せず、`current_ids`、`redirect_targets`、同名候補を照合して必要分だけ追加取得する。関連リンクは自動巡回しない。
+- `inactive` の現行 ID または `redirect` の移転先が一つなら `next_key` で次の結果を示す。既出キーは再利用し、入力込み64件に達して一意の次候補が未取得なら `follow_limit: true` を付ける。複数候補は自動選択せず、`current_ids`、`redirect_targets`、同名候補を照合して必要分だけ追加取得する。関連リンクは自動巡回しない。
 - `record_ids`（直接一致）、`evidence_ids`（ページ・節の有効な根拠）、`wiki_ids`（関連ページ）を応答直下の `records` と `wiki` の ID 別オブジェクトで引く。ページの未反映記録も `unreflected_ids` で引く。同じ ID の現行版は一度だけ収録し、根拠と未反映記録を区別する。失効した節は後続記録があっても復活させない。
 
 ### 対象の同定
@@ -294,7 +294,7 @@ Tailscale Serve などのリバースプロキシが外部の `Host` を転送�
 
 1. サーバーのデータディレクトリに通常の HTTP 用 `agents.json` を用意する。接続元ごとに十分にランダムなトークンを登録し、秘密を安全に配布する。保護対象や利用者が異なる環境はそれぞれ別のデータディレクトリと認証設定を使う。
 2. サーバー上で `irminsul --http --api --listen 127.0.0.1:8765 <データディレクトリ>` を実行する。既存の `/mcp` と同じ待ち受けに `/api/v1/memory` を追加する。`--api` を指定しない場合、JSON API は無効。
-3. 接続を許可したネットワークの HTTPS リバースプロキシからループバックへ転送する。例として、[Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve) が利用できる環境で `tailscale serve --bg 8765` を実行し、表示された HTTPS のホスト名を使う。この例では MCP と JSON API の両方が tailnet 内で公開される。ネットワークの接続範囲を制限し、プロキシのログに Authorization ヘッダーや本文を残さない。
+3. 接続を許可したネットワークの HTTPS リバースプロキシからループバックへ転送する。例として、[Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve) が利用できる環境で `tailscale serve --bg 8765` を実行し、表示された HTTPS のホスト名を使う。この構成では MCP と JSON API の両方が tailnet 内で公開される。ネットワークの接続範囲を制限し、プロキシのログに Authorization ヘッダーや本文を残さない。
 4. クライアントに Irminsul バイナリと [ローカル用 Skill](../.agents/skills/irminsul-remote/SKILL.md) を配置する。対応するクライアントの Skill フォルダに `irminsul-remote/SKILL.md` としてコピーし、`irminsul skill check <SKILL.md のパス> remote` で版を確認できる。
 5. クライアントのエージェントが起動する環境で `IRMINSUL_REMOTE_URL` に HTTPS のオリジン（例 `https://memory.example.net`）、`IRMINSUL_REMOTE_TOKEN_FILE` にトークン1件を保存した通常ファイル（権限 `0600`）のパスを指定する。認証情報を URL やコマンド引数に載せない。
 
@@ -306,7 +306,7 @@ JSON API は Bearer 認証を使い、`POST /api/v1/memory` に `Content-Type: a
 {"operation":"get","arguments":{"key":"camera-a"}}
 ```
 
-`operation` は `search`、`get`、`get_many`、`record`、`correct` のいずれか。`arguments` は対応する下記 MCP ツールと同じ。成功時の本文はツールの構造化結果と同じ JSON。エラーは HTTP ステータスで区別し、アプリケーションのエラーでは `{"error":"version_conflict"}` のようにコードを返す。書き込みの応答を失った場合に再送するなら、元の JSON と `request_id` を使う。認証された接続元が記録者となり、5操作のアクセス範囲は MCP と共通。Dreaming 用の管理操作、原本の読み出し、物理削除は JSON API の対象外。
+`operation` は `search`、`get`、`get_many`、`record`、`correct` のいずれか。`arguments` は対応する下記 MCP ツールと同じ。成功時の本文はツールの構造化結果と同じ JSON。エラーは HTTP ステータスと `error` のコードで区別する。対象 UUID のエラーには `entity_id` も付く。書き込みの応答を失った場合に再送するなら、元の JSON と `request_id` を使う。認証された接続元が記録者となり、5操作のアクセス範囲は MCP と共通。Dreaming 用の管理操作、原本の読み出し、物理削除は JSON API の対象外。
 
 ### MCP と JSON API が共有する記憶操作
 
@@ -375,7 +375,7 @@ CLIのオプションは開発機のヘルプで確認した。実際の無人�
 
 ## 5. 次期設計への移行と検証
 
-第1段階をスキーマ 6、第2段階をスキーマ 7、第3段階をスキーマ 8、第4段階をスキーマ 9 で実装した。第5段階ではスキーマ 9 のまま参照先の解決と根拠の取得を追加した。実装単位は[記憶のモデル](memory.md)の責務に沿って分ける。段階ごとに架空データを使い、旧版に対して維持する挙動と、新たに可能になる操作を確認する。
+第1段階をスキーマ 6、第2段階をスキーマ 7、第3段階をスキーマ 8、第4段階をスキーマ 9 で実装した。第5段階ではスキーマ 9 のまま参照先の解決と根拠の取得を追加した。スキーマ 10 では日常の Dreaming の差分確認にトークンを導入した。実装単位は[記憶のモデル](memory.md)の責務に沿って分ける。段階ごとに架空データを使い、旧版に対して維持する挙動と、新たに可能になる操作を確認する。
 
 ### 実装順と合格条件
 
