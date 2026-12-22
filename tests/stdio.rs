@@ -121,6 +121,30 @@ fn two_stdio_processes_require_config_and_share_committed_records() {
     };
     assert_eq!(numeric["minimum"].as_f64(), Some(1.0));
     assert_eq!(numeric["maximum"].as_f64(), Some(3.0));
+    let search_schema = &tools
+        .iter()
+        .find(|tool| tool["name"] == "memory_search")
+        .unwrap()["inputSchema"];
+    assert_eq!(
+        search_schema["properties"]["query"]["minLength"].as_u64(),
+        Some(1)
+    );
+    let record_schema = &tools
+        .iter()
+        .find(|tool| tool["name"] == "memory_record")
+        .unwrap()["inputSchema"];
+    assert_eq!(
+        record_schema["$defs"]["Fact"]["properties"]["text"]["minLength"].as_u64(),
+        Some(1)
+    );
+    let correct_schema = &tools
+        .iter()
+        .find(|tool| tool["name"] == "memory_correct")
+        .unwrap()["inputSchema"];
+    assert_eq!(
+        correct_schema["properties"]["reason"]["minLength"].as_u64(),
+        Some(1)
+    );
     let entity = uuid::Uuid::new_v4();
     let rejected = a.request(
         20,
