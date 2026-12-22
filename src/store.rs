@@ -42,7 +42,7 @@ pub enum Error {
 }
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
-pub const SCHEMA: i64 = 9;
+pub const SCHEMA: i64 = 10;
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// DB ヘッダを書き換えずに接続オプション（待機時間と外部キー制約）だけを設定する。
@@ -115,6 +115,9 @@ pub fn migrate(db: &mut Connection) -> Result<()> {
         CREATE INDEX memory_duplicates ON memories(searchable) WHERE NOT withdrawn;
         PRAGMA user_version = 9;",
         )?;
+    }
+    if version < 10 {
+        tx.execute_batch(include_str!("dreaming_sequence.sql"))?;
     }
     tx.commit()?;
     enable_wal(db)?;

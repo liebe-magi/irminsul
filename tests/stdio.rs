@@ -408,10 +408,16 @@ fn mcp_combines_wiki_questions_and_new_records_until_a_citation_is_retracted() {
     assert_eq!(matched["wiki"][0]["sources"].as_array().unwrap().len(), 2);
     let added = call("memory_record", record("鍵は返却済み", "台帳"));
     // 変更を確認しても、ページに反映するまでは検索時の補足が必要。
+    let changes = cli()
+        .current_dir(&dir)
+        .args(["changes", "--since-last-dream"])
+        .output()
+        .unwrap();
+    let changes: Value = serde_json::from_slice(&changes.stdout).unwrap();
     assert!(
         cli()
             .current_dir(&dir)
-            .args(["finish-dream", "0", "3"])
+            .args(["finish-dream", "0", "3", changes["token"].as_str().unwrap()])
             .output()
             .unwrap()
             .status

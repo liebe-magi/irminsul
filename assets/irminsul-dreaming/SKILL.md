@@ -231,4 +231,4 @@ description: Irminsul のデータディレクトリで Dreaming を実行する
 
 資料全体を照合し、記録・Wiki・保留先を確認した資料ごとに `irminsul source-finish <id> <version>` を実行する。再取得し、対象資料の警告が消えたことを確認する。途中で版や内容が変わった場合は完了を見送り、反映済みの記録も次回照合する。部分移行では未完了に残す。資料の確認は記憶の差分を消費しない。
 
-対象範囲・根拠 ID・判断・保留先を `dreaming/reports/` に残す。途中で失敗したら完了位置を進めない。差分があり、全件を確認した場合だけ、最初に受け取った数値で `irminsul finish-dream <after> <through>` を実行する。競合時は他の整理結果と照合する。最後に `irminsul dream-unlock <token>` でロックを解放する。今回の書き込みは次回の確認対象に残し、自分の変更を追って再帰的に実行しない。
+対象範囲・根拠 ID・判断・保留先を `dreaming/reports/` に残す。途中で失敗したら完了位置を進めない。差分があり、全件を確認した場合だけ、最初に受け取った `after`・`through`・`token` で `irminsul finish-dream <after> <through> <token>` を実行する。`version_conflict` なら差分を取り直し、再確認してから完了する。最後に `irminsul dream-unlock <token>` でロックを解放する。今回の書き込みは次回の確認対象に残し、自分の変更を追って再帰的に実行しない。

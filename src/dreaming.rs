@@ -2,6 +2,7 @@
 use crate::store::Error;
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const PAGE_SIZE: i64 = 100;
 
@@ -70,13 +71,25 @@ pub fn stats(db: &Connection) -> Result<Value, Error> {
 pub fn changes(db: &Connection) -> Result<Value, Error> {
     let tx = db.unchecked_transaction()?;
     let after = cursor(&tx)?;
-    let mut stmt = tx.prepare(
+    let mut batch = change_batch(&tx, after, i64::MAX)?;
+    if batch["through"] != after {
+        batch["token"] = json!(change_token(&batch)?);
+    }
+    Ok(batch)
+}
+
+fn change_token(batch: &Value) -> Result<String, Error> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(batch)?)))
+}
+
+fn change_batch(db: &Connection, after: i64, end: i64) -> Result<Value, Error> {
+    let mut stmt = db.prepare(
         "SELECT c.seq, c.memory_id, c.version, nullif(m.topic,'')
          FROM dream_changes c JOIN memories m ON m.id=c.memory_id
-         WHERE c.seq > ?1 ORDER BY c.seq LIMIT ?2",
+         WHERE c.seq > ?1 AND c.seq <= ?2 ORDER BY c.seq LIMIT ?3",
     )?;
     let mut through = after;
-    let mut rows = stmt.query(params![after, PAGE_SIZE])?;
+    let mut rows = stmt.query(params![after, end, PAGE_SIZE])?;
     let mut changes = Vec::new();
     while let Some(row) = rows.next()? {
         through = row.get(0)?;
@@ -87,27 +100,29 @@ pub fn changes(db: &Connection) -> Result<Value, Error> {
 }
 
 // 確認開始時に読んだ範囲だけを確定する。同時に別の整理が完了したら再取得する。
-pub fn finish(db: &mut Connection, actor: &str, after: i64, through: i64) -> Result<Value, Error> {
+pub fn finish(
+    db: &mut Connection,
+    actor: &str,
+    after: i64,
+    through: i64,
+    token: &str,
+) -> Result<Value, Error> {
+    if through <= after {
+        return Err(Error::Invalid);
+    }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if cursor(&tx)? != after {
         return Err(Error::Conflict);
     }
-    // 物理削除で seq に欠番が生じても 1 ページ分の実件数で検証する。
-    let count: i64 = tx.query_row(
-        "SELECT count(*) FROM dream_changes WHERE seq > ?1 AND seq <= ?2",
-        params![after, through],
-        |r| r.get(0),
-    )?;
-    if through <= after
-        || count == 0
-        || count > PAGE_SIZE
-        || tx.execute(
-            "INSERT INTO dream_runs(through_seq, actor) SELECT seq, ?2 FROM dream_changes WHERE seq=?1",
-            params![through, actor],
-        )? != 1
-    {
-        return Err(Error::Invalid);
+    // 新たに追記された変更は次回に残し、確認範囲内の削除・改名だけを検出する。
+    let batch = change_batch(&tx, after, through)?;
+    if batch["through"] != through || change_token(&batch)? != token {
+        return Err(Error::Conflict);
     }
+    tx.execute(
+        "INSERT INTO dream_runs(through_seq, actor) VALUES (?1, ?2)",
+        params![through, actor],
+    )?;
     tx.commit()?;
     Ok(json!({"last_dream":through}))
 }
@@ -214,7 +229,6 @@ fn entity_summary(db: &Connection, id: &str) -> Result<Value, Error> {
 
 // 前回の完了位置から、その時点で残っている項目を読む。位置は削除でずれる行番号にしない。
 pub fn review(db: &mut Connection, mode: &str, finish: Option<&str>) -> Result<Value, Error> {
-    use sha2::{Digest, Sha256};
     let structure = match mode {
         "structure" => true,
         "reflection" => false,

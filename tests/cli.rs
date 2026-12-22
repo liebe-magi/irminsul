@@ -28,6 +28,23 @@ fn cli(dir: &Path, args: &[&str], input: Option<&Value>) -> Result<Value, String
     Ok(serde_json::from_slice(&output.stdout).unwrap())
 }
 
+fn changes(dir: &Path) -> Value {
+    cli(dir, &["changes", "--since-last-dream"], None).unwrap()
+}
+
+fn finish_changes(dir: &Path, batch: &Value) -> Result<Value, String> {
+    cli(
+        dir,
+        &[
+            "finish-dream",
+            &batch["after"].to_string(),
+            &batch["through"].to_string(),
+            batch["token"].as_str().unwrap(),
+        ],
+        None,
+    )
+}
+
 fn record() -> Value {
     json!({"request_id":Uuid::new_v4(),"topic":"camera-a","aliases":["前のカメラ"],
         "valid_from":"2025-01-01T00:00:00Z",
@@ -92,6 +109,45 @@ fn installed_dreaming_examples_preserve_the_observation_time_on_correction() {
 }
 
 #[test]
+fn daily_dream_rejects_stale_batch_after_forgetting_tail_or_interior() {
+    for forget_tail in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        cli(root.path(), &["init", "tree", "local"], None).unwrap();
+        let dir = root.path().join("tree");
+        let first = cli(&dir, &["record"], Some(&record())).unwrap();
+        let last = cli(&dir, &["record"], Some(&record())).unwrap();
+        let stale = changes(&dir);
+        assert_eq!(stale["through"], 2);
+        let removed = if forget_tail { last } else { first };
+        cli(
+            &dir,
+            &[
+                "forget",
+                removed["id"].as_str().unwrap(),
+                "--reason",
+                "試験",
+                "--yes",
+            ],
+            None,
+        )
+        .unwrap();
+        let mut replacement = record();
+        replacement["fact"]["text"] = json!("別の記録");
+        let added = cli(&dir, &["record"], Some(&replacement)).unwrap();
+        assert_eq!(
+            finish_changes(&dir, &stale).unwrap_err(),
+            "version_conflict"
+        );
+        let current = changes(&dir);
+        assert_eq!(current["after"], 0);
+        assert_eq!(current["through"], 3);
+        assert_eq!(current["changes"][1]["id"], added["id"]);
+        assert_eq!(finish_changes(&dir, &current).unwrap()["last_dream"], 3);
+        assert!(changes(&dir).get("token").is_none());
+    }
+}
+
+#[test]
 fn local_review_leaves_concurrent_changes_pending_and_round_trips_backup() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("tree");
@@ -120,9 +176,9 @@ fn local_review_leaves_concurrent_changes_pending_and_round_trips_backup() {
         "reason":"重複","revision":{"retract":{"source":{"kind":"document","reference":"台帳 #2"}}}});
     cli(&dir, &["correct"], Some(&retract)).unwrap();
     assert!(cli(&dir, &["finish-dream", "0", "3"], None).is_err());
-    cmd(&["finish-dream", "0", "1"]);
+    finish_changes(&dir, &before).unwrap();
     assert_eq!(
-        cli(&dir, &["finish-dream", "0", "2"], None).unwrap_err(),
+        finish_changes(&dir, &before).unwrap_err(),
         "version_conflict"
     );
     let pending = cmd(&["changes", "--since-last-dream"]);
@@ -135,7 +191,7 @@ fn local_review_leaves_concurrent_changes_pending_and_round_trips_backup() {
     );
     let backup = cmd(&["backup"]);
     let file = backup["backup"].as_str().unwrap();
-    cmd(&["finish-dream", "1", "2"]);
+    finish_changes(&dir, &pending).unwrap();
     assert_eq!(cmd(&["stats"])["pending_changes"], 0);
     assert!(cli(root.path(), &["restore", file, "tree", "other"], None).is_err());
     assert!(cli(root.path(), &["init", "tree", "other"], None).is_err());
@@ -216,8 +272,9 @@ fn pages_cannot_skip_unseen_changes() {
         store::record(&mut db, "local", serde_json::from_value(record()).unwrap()).unwrap();
     }
     assert_eq!(dreaming::changes(&db).unwrap()["through"], 100);
-    assert!(dreaming::finish(&mut db, "local", 0, 101).is_err());
-    dreaming::finish(&mut db, "local", 0, 100).unwrap();
+    let batch = dreaming::changes(&db).unwrap();
+    assert!(dreaming::finish(&mut db, "local", 0, 101, batch["token"].as_str().unwrap()).is_err());
+    dreaming::finish(&mut db, "local", 0, 100, batch["token"].as_str().unwrap()).unwrap();
     let next = dreaming::changes(&db).unwrap();
     assert_eq!(next["after"], 100);
     assert_eq!(next["changes"][0]["seq"], 101);
@@ -318,7 +375,8 @@ fn schema_two_migration_retains_dream_position_and_lists_unpublished_topics() {
     db.execute_batch(include_str!("../src/dreaming.sql"))
         .unwrap();
     store::record(&mut db, "a", serde_json::from_value(record()).unwrap()).unwrap();
-    dreaming::finish(&mut db, "a", 0, 1).unwrap();
+    let batch = dreaming::changes(&db).unwrap();
+    dreaming::finish(&mut db, "a", 0, 1, batch["token"].as_str().unwrap()).unwrap();
     let file = cli(root.path(), &["backup"], None).unwrap();
     cli(
         root.path(),
@@ -402,7 +460,7 @@ fn document_review_tracks_verified_versions_and_does_not_reimport_claims() {
     );
     assert_eq!(cmd(&["stats"])["records"], 1);
     assert_eq!(cmd(&["inspect", "camera-a"])["records"], json!([]));
-    cmd(&["finish-dream", "0", "2"]);
+    finish_changes(&dir, &changes(&dir)).unwrap();
     assert_eq!(cmd(&["stats"])["pending_sources"], 1);
     cmd(&["source-finish", id, "2"]);
     let info = cmd(&["source-inspect", id]);
@@ -1121,11 +1179,7 @@ fn forget_physically_deletes_memory_blocks_reimport_and_keeps_dream_paging_worki
     // 一度 dream_runs に記録しておく（forget 時の FK 整合と adjusted_dream_runs も検証する）。
     let changes = cmd(&["changes", "--since-last-dream"]);
     let dream_through = changes["through"].as_i64().unwrap();
-    cmd(&[
-        "finish-dream",
-        &changes["after"].to_string(),
-        &dream_through.to_string(),
-    ]);
+    finish_changes(&dir, &changes).unwrap();
 
     // --reason に別フラグを誤指定した場合、--yes 欠落、重複フラグはいずれも拒否する。
     assert!(
@@ -1405,11 +1459,7 @@ fn forget_physically_deletes_memory_blocks_reimport_and_keeps_dream_paging_worki
     let page1 = cmd(&["changes", "--since-last-dream"]);
     assert_eq!(page1["changes"].as_array().unwrap().len(), 96);
     assert!(page1["through"].as_i64().unwrap() - page1["after"].as_i64().unwrap() > 100);
-    cmd(&[
-        "finish-dream",
-        &page1["after"].to_string(),
-        &page1["through"].to_string(),
-    ]);
+    finish_changes(&dir, &page1).unwrap();
     assert_eq!(cmd(&["stats"])["pending_changes"], 0);
 }
 
@@ -2000,7 +2050,8 @@ fn schema_five_restore_does_not_infer_entities_or_change_legacy_receipt_digests(
         [Sha256::digest(old.as_bytes()).to_vec()],
     )
     .unwrap();
-    dreaming::finish(&mut db, "local", 0, 1).unwrap();
+    let batch = dreaming::changes(&db).unwrap();
+    dreaming::finish(&mut db, "local", 0, 1, batch["token"].as_str().unwrap()).unwrap();
     drop(db);
     let snap = cli(root.path(), &["backup"], None).unwrap();
     cli(
@@ -2823,7 +2874,7 @@ fn independent_reviews_hide_stale_material_and_reject_replayed_work() {
     };
     let x = save("inference");
     let y = save("observation");
-    run(&["finish-dream", "0", "2"]);
+    finish_changes(&dir, &changes(&dir)).unwrap();
     let draft = json!({"pages":[{"title":"野外の比較","version":0,"sections":[{"version":0,
         "markdown":"推論の要約","questions":["雨天も可能か"],"sources":[{"id":x,"version":1}]}]}]});
     cli(&dir, &["wiki-edit"], Some(&draft)).unwrap();
@@ -2984,7 +3035,7 @@ fn restoring_schema_eight_adds_empty_reviews_and_preserves_daily_progress() {
         "text":"移行試験","source":{"kind":"observation","reference":"架空の資料"}}})),
     )
     .unwrap();
-    cli(&old, &["finish-dream", "0", "1"], None).unwrap();
+    finish_changes(&old, &changes(&old)).unwrap();
     rusqlite::Connection::open(old.join("irminsul.sqlite3"))
         .unwrap()
         .execute_batch(

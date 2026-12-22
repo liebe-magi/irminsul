@@ -46,7 +46,7 @@ irminsul [--dir <data-directory>] <command>    Default: working directory
   dream-review <structure|reflection>           Inspect the next review batch without advancing
   finish-review <structure|reflection> <token>  Acknowledge an unchanged review batch
   changes --since-last-dream                    Up to 100 changes, no acknowledgement
-  finish-dream <after> <through>                Mark the reviewed range complete
+  finish-dream <after> <through> <token>        Mark the reviewed range complete
   dream-lock [--ttl <seconds>]                  Acquire a cooperative Dreaming lock (1..604800s, default 1800s)
   dream-lock --renew <token> [--ttl <seconds>]  Extend an existing Dreaming lock
   dream-unlock <token> | --force [--allow-active]
@@ -226,12 +226,9 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
         args,
         ["record" | "correct" | "wiki-publish" | "wiki-edit" | "entity-edit" | "relation-edit"]
             | ["wiki-unpublish" | "source-register", _]
+            | ["finish-dream", _, _, _]
             | [
-                "finish-dream"
-                    | "finish-review"
-                    | "source-finish"
-                    | "topic-rename"
-                    | "alias-remove",
+                "finish-review" | "source-finish" | "topic-rename" | "alias-remove",
                 _,
                 _
             ]
@@ -342,11 +339,12 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
             dreaming::review(&mut db, mode, Some(token))?
         }
         ["changes", "--since-last-dream"] => dreaming::changes(&db)?,
-        ["finish-dream", after, through] => dreaming::finish(
+        ["finish-dream", after, through, token] => dreaming::finish(
             &mut db,
             &local_actor(&dir)?,
             after.parse()?,
             through.parse()?,
+            token,
         )?,
         ["inspect-many", keys @ ..] => store::get_many(&db, many_args(keys)?)?,
         [command @ ("inspect" | "search"), key, flags @ ..] => {
