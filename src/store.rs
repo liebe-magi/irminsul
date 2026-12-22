@@ -884,7 +884,8 @@ fn forget_impl(
                     WHERE m.memory_id IN target AND a.entity_id IS NOT NULL
                  ),
                  entities_used(id) AS (
-                    SELECT id FROM linked UNION SELECT root FROM entity_roots WHERE id IN linked
+                    SELECT id FROM entity_roots
+                    WHERE root IN (SELECT root FROM entity_roots WHERE id IN linked)
                  )
                  SELECT id FROM target
                  UNION SELECT topic FROM topics

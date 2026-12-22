@@ -221,7 +221,7 @@ MCP の `memory_get_many` に `{"keys":["camera-a","trip-kit"]}` を渡す。JSO
 | `check [--full]` | スキーマ、主要な表・列・トリガー、SQLite の整合性と外部キーを検査。`--full` で一時コピーに対する FTS5 整合性も検証。`forget_meta` 表欠損時は `forget_meta_missing: true`（`backup`→`restore` で修復可）、ソルトの異常時は `missing_claim_salt` で失敗する |
 | `backup [--output <path>]` / `restore` | 下記の DB スナップショットの作成（任意出力先指定可）と新規ディレクトリへの復元 |
 
-Paimon の残存点検に使う場合は、忘却前に `irminsul forget <記録ID> --dry-run --audit-terms` の JSON を `paimon --dir <プロファイル> audit --forget-preview` へパイプする。必要なら両方のコマンドに通常どおりデータディレクトリや点検条件を指定する。関連する名前・別名・言及・UUID を `audit_terms` に含むため、出力は非公開のプロファイル点検に限って扱う。検索語は1行の表記に限り、本文・言い換えの点検に必要な語は Paimon 側で補う。
+Paimon の残存点検に使う場合は、忘却前に `irminsul forget <記録ID> --dry-run --audit-terms` の JSON を `paimon --dir <プロファイル> audit --forget-preview` へパイプする。必要なら両方のコマンドに通常どおりデータディレクトリや点検条件を指定する。関連する名前・別名・言及・UUID を `audit_terms` に含む（統合済みの対象では同じ統合先に解決する元の UUID・名前・別名も含む）ため、出力は非公開のプロファイル点検に限って扱う。検索語は1行の表記に限り、本文・言い換えの点検に必要な語は Paimon 側で補う。
 
 **差分を失わないための規則**　スキーマ 2 で導入した `dream_changes` に記録の追加と版の更新をトリガーで記録する。訂正では元の記録の更新と新しい記録の追加が別々に並ぶ。スキーマ 1 から移行したときは既存の各記録の最新版を一度ずつ登録する。過去の撤回理由は引き続き履歴から取得する。原資料・対象・関係・Wiki の編集や登録だけでは変更一覧に載らない。未反映の判定は整理の完了位置から独立している。変更が空でも索引で失効ページや移行時の未登録トピックを確認できる。
 

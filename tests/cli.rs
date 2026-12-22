@@ -2011,9 +2011,16 @@ fn entity_identification_is_reversible_and_independent_of_the_record() {
         2
     );
 
+    edit(json!({"op":"alias_add","id":b,"version":3,"alias":"旧試験機"})).unwrap();
     let second = json!({"request_id":Uuid::new_v4(),"entity_ids":[b],"fact":{"text":"青色","source":{"kind":"statement","reference":"台帳2"}}});
     let second_id = cli(&dir, &["record"], Some(&second)).unwrap()["id"].clone();
-    edit(json!({"op":"merge","id":b,"version":3,"into":a,"reason":"同一と仮定"})).unwrap();
+    edit(json!({"op":"merge","id":b,"version":4,"into":a,"reason":"同一と仮定"})).unwrap();
+    let preview = cmd(&["forget", id, "--dry-run", "--audit-terms"]);
+    let terms = preview["audit_terms"].as_array().unwrap();
+    // This record links only to the root. A saved reference may still use the merged UUID.
+    assert!(terms.contains(&json!(b)));
+    assert!(terms.contains(&json!("試作機")));
+    assert!(terms.contains(&json!("旧試験機")));
     for key in [&a, &b] {
         let joined = cmd(&["inspect", key]);
         assert_eq!(joined["reference"]["key"], *key);
@@ -2023,7 +2030,7 @@ fn entity_identification_is_reversible_and_independent_of_the_record() {
         assert_eq!(joined["records"][1]["mentions"][0]["resolved_id"], a);
     }
     assert!(edit(json!({"op":"merge","id":a,"version":2,"into":b,"reason":"循環"})).is_err());
-    edit(json!({"op":"unmerge","id":b,"version":4,"reason":"製造番号が異なる"})).unwrap();
+    edit(json!({"op":"unmerge","id":b,"version":5,"reason":"製造番号が異なる"})).unwrap();
     assert_eq!(cmd(&["inspect", &b])["records"][0]["id"], second_id);
     let history = cmd(&["inspect", &a, "--history"]);
     assert_eq!(history["records"].as_array().unwrap().len(), 1);
