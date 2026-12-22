@@ -80,19 +80,24 @@ pub async fn run(args: &[&str]) -> Result<Value, SetupError> {
         .map_err(|e| format!("remote connection failed: {}", e.without_url()))?;
     let status = response.status();
     if !status.is_success() {
-        let message = response
-            .json::<Value>()
-            .await
-            .ok()
-            .and_then(|value| value["error"].as_str().map(str::to_owned))
-            .filter(|code| {
-                code.len() <= 64 && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-            });
-        return Err(match message {
-            Some(code) => format!("remote HTTP {status}: {code}"),
-            None => format!("remote HTTP {status}"),
+        let body = response.json::<Value>().await.unwrap_or_default();
+        let code = body["error"].as_str().filter(|code| {
+            code.len() <= 64 && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        });
+        let mut message = format!("remote HTTP {status}");
+        if let Some(code) = code {
+            message.push_str(": ");
+            message.push_str(code);
+            if matches!(code, "unknown_entity_id" | "duplicate_entity_id")
+                && let Some(id) = body["entity_id"]
+                    .as_str()
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            {
+                message.push_str(": ");
+                message.push_str(&id.to_string());
+            }
         }
-        .into());
+        return Err(message.into());
     }
     let data: Value = response
         .json()

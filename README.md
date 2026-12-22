@@ -8,7 +8,7 @@
 
 Irminsul is a persistent source of truth shared across multiple AI agents and clients (Codex, Claude Code, Antigravity, T3 Code, etc.) for a single user. Implemented in Rust and SQLite, it runs locally as an **MCP server** and **CLI**.
 
-> **Status**: v0.4.0 (schema v9). Ready for local personal use (remote exposure and automatic conversation ingestion are not yet in scope). Dual-licensed under `MIT OR Apache-2.0`.
+> **Status**: v0.4.0 (schema v10). Ready for local personal use (remote exposure and automatic conversation ingestion are not yet in scope). Dual-licensed under `MIT OR Apache-2.0`.
 >
 > **Language note**: Design documents (`docs/`), bundled Skills, and generated workspace templates are currently written in Japanese. Modern LLMs handle them directly; English localization is left for future work.
 
@@ -187,7 +187,7 @@ Omit `--dir <data-directory>` to operate on the current working directory.
 | `irminsul record` / `correct` | Read one MCP-format JSON payload from stdin and apply it |
 | `irminsul dream-review structure` / `irminsul dream-review reflection` | Inspect links, duplicates and open questions or revisit evidence across time. Each review resumes independently. |
 | `irminsul finish-review <mode> <token>` | Confirm the reviewed batch after checking the results and recording the decisions |
-| `irminsul changes --since-last-dream` / `finish-dream <after> <through>` | Fetch unreviewed changes since the last Dreaming run and advance the watermark |
+| `irminsul changes --since-last-dream` / `finish-dream <after> <through> <token>` | Fetch unreviewed changes since the last Dreaming run and advance the watermark |
 | `irminsul dream-lock [--ttl <s> \| --renew <token>]` / `dream-unlock` | Acquire, extend, or release the cooperative Dreaming lock |
 | `irminsul source-register` / `source-index` / `source-read` / `source-finish` | Register, verify, read, and mark reviewed Markdown editions under `sources/` |
 | `irminsul wiki-edit` / `wiki-history <page-id>` | Publish [linked pages and versioned sections](docs/runtime.md#wiki-と未反映の記憶) in one batch or review local edits. Use `inspect` with a page or section UUID to follow links and backlinks. |
@@ -263,6 +263,8 @@ irminsul --dir "$work/restored" check --full
 ---
 
 ## Development & Testing
+
+Push development changes to `develop`. When a batch is ready, open a pull request from `develop` into `main` and merge after review and tests. Deploy production from `main`.
 
 All tests use temporary databases and ephemeral loopback ports; no external agents or API keys are required.
 

@@ -47,6 +47,8 @@ description: Irminsul のデータディレクトリで Dreaming を実行する
 
 依頼範囲で根拠が明確な変更を行う。直接の SQL 更新や物理削除は行わない。本人の明示的な依頼による物理削除（`irminsul forget`）は不可逆（`restore` で復旧不可）であるため、Dreaming エージェント自身では実行せず、本人がローカル環境で事前 `irminsul backup` と `--dry-run` 確認のうえ `--reason <理由> --yes` を付けて実行するよう案内する（`--reason` に忘却対象の本文や固有名詞を書かない）。
 
+本人が Paimon 側の残存点検も行う場合は、忘却前に同じ記録 ID・`--chain` 条件で `forget --dry-run --audit-terms` を使い、出力を対象プロファイルの `paimon audit --forget-preview` に渡せる。プレビューの関連語を共有の作業報告に貼らない。引用や完全一致で追跡できない部分転記・言い換え、既存のバックアップや原本の扱いは別途確認する。
+
 `irminsul record` と `irminsul correct` は標準入力から JSON を1件ずつ受け取る。以下は架空の機材ノートの例。実行時は本文・日時・出典を実際の根拠に合わせ、`source.document` に照合した資料の ID と版を入れる。`request_id` は操作ごとに新しい UUID を生成し、再送時だけ同じ ID と入力を使う。
 
 ### 継続する状態を登録する（`irminsul record`）
@@ -142,6 +144,8 @@ description: Irminsul のデータディレクトリで Dreaming を実行する
 
 4. 次の各行は `irminsul entity-edit` の標準入力に一件ずつ渡す例。言及があれば `assign` に言及 ID とその版を使う。言及がない記録には `link` に記録 ID とその版を使う。ID と版は実際に読み取ったものに差し替える。
 
+改名・別名の追加で `ambiguous_key` が返った場合は、同名の候補を UUID と根拠で区別する。呼称の一致だけで統合しない。
+
 ```text
 {"op":"create","name":"試験機 A","aliases":["北棟の試験機"]}
 {"op":"assign","mention_id":"<言及UUID>","version":1,"entity_id":"<対象UUID>"}
@@ -231,4 +235,6 @@ description: Irminsul のデータディレクトリで Dreaming を実行する
 
 資料全体を照合し、記録・Wiki・保留先を確認した資料ごとに `irminsul source-finish <id> <version>` を実行する。再取得し、対象資料の警告が消えたことを確認する。途中で版や内容が変わった場合は完了を見送り、反映済みの記録も次回照合する。部分移行では未完了に残す。資料の確認は記憶の差分を消費しない。
 
-対象範囲・根拠 ID・判断・保留先を `dreaming/reports/` に残す。途中で失敗したら完了位置を進めない。差分があり、全件を確認した場合だけ、最初に受け取った数値で `irminsul finish-dream <after> <through>` を実行する。競合時は他の整理結果と照合する。最後に `irminsul dream-unlock <token>` でロックを解放する。今回の書き込みは次回の確認対象に残し、自分の変更を追って再帰的に実行しない。
+対象範囲・根拠 ID・判断・保留先を `dreaming/reports/` に残す。途中で失敗したら完了位置を進めない。差分があり、全件を確認した場合だけ、最初に受け取った `after`・`through`・`token` で `irminsul finish-dream <after> <through> <token>` を実行する。`version_conflict` なら差分を取り直し、再確認してから完了する。最後に `irminsul dream-unlock <token>` でロックを解放する。今回の書き込みは次回の確認対象に残し、自分の変更を追って再帰的に実行しない。
+
+バックアップは SQLite DB のスナップショット。外部保存先へ送る運用では、正常に作成できたファイルと、スキーマ・チェックサムを含む `backup` の出力を対応づけて保管する。`missing_claim_salt` はバックアップの失敗として報告する。原本・作業ファイル・認証設定は別に保全する。

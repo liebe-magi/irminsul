@@ -28,6 +28,23 @@ fn cli(dir: &Path, args: &[&str], input: Option<&Value>) -> Result<Value, String
     Ok(serde_json::from_slice(&output.stdout).unwrap())
 }
 
+fn changes(dir: &Path) -> Value {
+    cli(dir, &["changes", "--since-last-dream"], None).unwrap()
+}
+
+fn finish_changes(dir: &Path, batch: &Value) -> Result<Value, String> {
+    cli(
+        dir,
+        &[
+            "finish-dream",
+            &batch["after"].to_string(),
+            &batch["through"].to_string(),
+            batch["token"].as_str().unwrap(),
+        ],
+        None,
+    )
+}
+
 fn record() -> Value {
     json!({"request_id":Uuid::new_v4(),"topic":"camera-a","aliases":["前のカメラ"],
         "valid_from":"2025-01-01T00:00:00Z",
@@ -92,6 +109,45 @@ fn installed_dreaming_examples_preserve_the_observation_time_on_correction() {
 }
 
 #[test]
+fn daily_dream_rejects_stale_batch_after_forgetting_tail_or_interior() {
+    for forget_tail in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        cli(root.path(), &["init", "tree", "local"], None).unwrap();
+        let dir = root.path().join("tree");
+        let first = cli(&dir, &["record"], Some(&record())).unwrap();
+        let last = cli(&dir, &["record"], Some(&record())).unwrap();
+        let stale = changes(&dir);
+        assert_eq!(stale["through"], 2);
+        let removed = if forget_tail { last } else { first };
+        cli(
+            &dir,
+            &[
+                "forget",
+                removed["id"].as_str().unwrap(),
+                "--reason",
+                "試験",
+                "--yes",
+            ],
+            None,
+        )
+        .unwrap();
+        let mut replacement = record();
+        replacement["fact"]["text"] = json!("別の記録");
+        let added = cli(&dir, &["record"], Some(&replacement)).unwrap();
+        assert_eq!(
+            finish_changes(&dir, &stale).unwrap_err(),
+            "version_conflict"
+        );
+        let current = changes(&dir);
+        assert_eq!(current["after"], 0);
+        assert_eq!(current["through"], 3);
+        assert_eq!(current["changes"][1]["id"], added["id"]);
+        assert_eq!(finish_changes(&dir, &current).unwrap()["last_dream"], 3);
+        assert!(changes(&dir).get("token").is_none());
+    }
+}
+
+#[test]
 fn local_review_leaves_concurrent_changes_pending_and_round_trips_backup() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("tree");
@@ -120,9 +176,9 @@ fn local_review_leaves_concurrent_changes_pending_and_round_trips_backup() {
         "reason":"重複","revision":{"retract":{"source":{"kind":"document","reference":"台帳 #2"}}}});
     cli(&dir, &["correct"], Some(&retract)).unwrap();
     assert!(cli(&dir, &["finish-dream", "0", "3"], None).is_err());
-    cmd(&["finish-dream", "0", "1"]);
+    finish_changes(&dir, &before).unwrap();
     assert_eq!(
-        cli(&dir, &["finish-dream", "0", "2"], None).unwrap_err(),
+        finish_changes(&dir, &before).unwrap_err(),
         "version_conflict"
     );
     let pending = cmd(&["changes", "--since-last-dream"]);
@@ -135,7 +191,7 @@ fn local_review_leaves_concurrent_changes_pending_and_round_trips_backup() {
     );
     let backup = cmd(&["backup"]);
     let file = backup["backup"].as_str().unwrap();
-    cmd(&["finish-dream", "1", "2"]);
+    finish_changes(&dir, &pending).unwrap();
     assert_eq!(cmd(&["stats"])["pending_changes"], 0);
     assert!(cli(root.path(), &["restore", file, "tree", "other"], None).is_err());
     assert!(cli(root.path(), &["init", "tree", "other"], None).is_err());
@@ -216,8 +272,9 @@ fn pages_cannot_skip_unseen_changes() {
         store::record(&mut db, "local", serde_json::from_value(record()).unwrap()).unwrap();
     }
     assert_eq!(dreaming::changes(&db).unwrap()["through"], 100);
-    assert!(dreaming::finish(&mut db, "local", 0, 101).is_err());
-    dreaming::finish(&mut db, "local", 0, 100).unwrap();
+    let batch = dreaming::changes(&db).unwrap();
+    assert!(dreaming::finish(&mut db, "local", 0, 101, batch["token"].as_str().unwrap()).is_err());
+    dreaming::finish(&mut db, "local", 0, 100, batch["token"].as_str().unwrap()).unwrap();
     let next = dreaming::changes(&db).unwrap();
     assert_eq!(next["after"], 100);
     assert_eq!(next["changes"][0]["seq"], 101);
@@ -318,7 +375,8 @@ fn schema_two_migration_retains_dream_position_and_lists_unpublished_topics() {
     db.execute_batch(include_str!("../src/dreaming.sql"))
         .unwrap();
     store::record(&mut db, "a", serde_json::from_value(record()).unwrap()).unwrap();
-    dreaming::finish(&mut db, "a", 0, 1).unwrap();
+    let batch = dreaming::changes(&db).unwrap();
+    dreaming::finish(&mut db, "a", 0, 1, batch["token"].as_str().unwrap()).unwrap();
     let file = cli(root.path(), &["backup"], None).unwrap();
     cli(
         root.path(),
@@ -402,7 +460,7 @@ fn document_review_tracks_verified_versions_and_does_not_reimport_claims() {
     );
     assert_eq!(cmd(&["stats"])["records"], 1);
     assert_eq!(cmd(&["inspect", "camera-a"])["records"], json!([]));
-    cmd(&["finish-dream", "0", "2"]);
+    finish_changes(&dir, &changes(&dir)).unwrap();
     assert_eq!(cmd(&["stats"])["pending_sources"], 1);
     cmd(&["source-finish", id, "2"]);
     let info = cmd(&["source-inspect", id]);
@@ -1121,11 +1179,7 @@ fn forget_physically_deletes_memory_blocks_reimport_and_keeps_dream_paging_worki
     // 一度 dream_runs に記録しておく（forget 時の FK 整合と adjusted_dream_runs も検証する）。
     let changes = cmd(&["changes", "--since-last-dream"]);
     let dream_through = changes["through"].as_i64().unwrap();
-    cmd(&[
-        "finish-dream",
-        &changes["after"].to_string(),
-        &dream_through.to_string(),
-    ]);
+    finish_changes(&dir, &changes).unwrap();
 
     // --reason に別フラグを誤指定した場合、--yes 欠落、重複フラグはいずれも拒否する。
     assert!(
@@ -1405,11 +1459,7 @@ fn forget_physically_deletes_memory_blocks_reimport_and_keeps_dream_paging_worki
     let page1 = cmd(&["changes", "--since-last-dream"]);
     assert_eq!(page1["changes"].as_array().unwrap().len(), 96);
     assert!(page1["through"].as_i64().unwrap() - page1["after"].as_i64().unwrap() > 100);
-    cmd(&[
-        "finish-dream",
-        &page1["after"].to_string(),
-        &page1["through"].to_string(),
-    ]);
+    finish_changes(&dir, &page1).unwrap();
     assert_eq!(cmd(&["stats"])["pending_changes"], 0);
 }
 
@@ -1502,6 +1552,12 @@ fn missing_forget_meta_can_be_checked_backed_up_and_repaired_via_restore() {
     assert_eq!(checked["integrity"], "ok");
     assert_eq!(checked["forget_meta_missing"], true);
     let snap = cli(&dir, &["backup"], None).unwrap();
+    assert_eq!(snap["schema"], store::SCHEMA);
+    assert_eq!(snap["sha256"], {
+        use sha2::{Digest, Sha256};
+        let bytes = std::fs::read(snap["backup"].as_str().unwrap()).unwrap();
+        format!("{:x}", Sha256::digest(bytes))
+    });
 
     // restore 先では forget_meta が自動修復され、check --full・通常書き込み・forget・Wiki 再公開阻止が通る。
     cli(
@@ -1545,31 +1601,122 @@ fn missing_forget_meta_can_be_checked_backed_up_and_repaired_via_restore() {
         "forgotten_claim"
     );
 
-    // 忘却履歴がある状態で claim_salt 行だけ欠損した場合、check は claim_salt_missing: true を返し、
-    // forget を含む全書き込みが missing_claim_salt で停止する。
-    {
-        let db = Connection::open(repaired.join("irminsul.sqlite3")).unwrap();
-        db.execute_batch("DELETE FROM forget_meta;").unwrap();
+    let db_path = repaired.join("irminsul.sqlite3").canonicalize().unwrap();
+    for damage in [
+        "DELETE FROM forget_meta WHERE key='claim_salt';",
+        "INSERT INTO forget_meta VALUES('claim_salt', x'01');",
+    ] {
+        Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(damage)
+            .unwrap();
+        let failed_backup = root.path().join("unrestorable.sqlite3");
+        let mut preview = vec!["forget", extra_saved["id"].as_str().unwrap(), "--dry-run"];
+        for args in [
+            vec!["check"],
+            vec!["check", "--full"],
+            vec!["backup", "--output", failed_backup.to_str().unwrap()],
+            preview.clone(),
+        ] {
+            assert_eq!(
+                cli(&repaired, &args, None).unwrap_err(),
+                "missing_claim_salt"
+            );
+        }
+        preview.pop();
+        preview.extend(["--reason", "試験", "--yes"]);
+        assert_eq!(
+            cli(&repaired, &preview, None).unwrap_err(),
+            "missing_claim_salt"
+        );
+        let rejected = root.path().join("rejected");
+        assert_eq!(
+            cli(
+                root.path(),
+                &["restore", db_path.to_str().unwrap(), "rejected", "local"],
+                None
+            )
+            .unwrap_err(),
+            "missing_claim_salt"
+        );
+        assert!(!failed_backup.exists());
+        assert!(!rejected.exists());
     }
-    let broken_check = cli(&repaired, &["check"], None).unwrap();
-    assert_eq!(broken_check["integrity"], "ok");
-    assert!(broken_check.get("forget_meta_missing").is_none());
-    assert_eq!(broken_check["claim_salt_missing"], true);
-    assert_eq!(
-        cli(
-            &repaired,
-            &[
-                "forget",
-                extra_saved["id"].as_str().unwrap(),
-                "--reason",
-                "ソルト欠損時忘却試行",
-                "--yes",
-            ],
-            None,
-        )
-        .unwrap_err(),
-        "missing_claim_salt"
+}
+
+#[test]
+fn forget_finds_verbatim_wiki_copies_across_editions_and_removes_dependents() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "local"], None).unwrap();
+    let dir = root.path().join("tree");
+    let run = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let save = |text: &str| {
+        let mut request = record();
+        request["fact"]["text"] = json!(text);
+        cli(&dir, &["record"], Some(&request)).unwrap()["id"].clone()
+    };
+    let forgotten = save("架空の識別子 ABC");
+    let kept = save("機体は稼働中");
+    let page = Uuid::new_v4().to_string();
+    let section = Uuid::new_v4();
+    let derived = Uuid::new_v4();
+    let copied = Uuid::new_v4();
+    let title_only = Uuid::new_v4().to_string();
+    let edit = |pages: Value| cli(&dir, &["wiki-edit"], Some(&json!({"pages":pages}))).unwrap();
+    edit(
+        json!([{"id":page,"title":"資料","version":0,"sections":[{"id":section,"version":0,
+        "markdown":"無関係な旧版","sources":[{"id":kept,"version":1}]}]}]),
     );
+    edit(
+        json!([{"id":page,"title":"資料","version":1,"sections":[{"id":section,"version":1,
+        "markdown":"架空の識別子 ＡＢＣ","sources":[{"id":kept,"version":1}]}]}]),
+    );
+    edit(json!([
+        {"id":page,"title":"資料","version":2,"sections":[{"id":section,"version":2,
+         "markdown":"出典を訂正した説明","sources":[{"id":forgotten,"version":1}]}]},
+        {"id":title_only,"title":"架空の識別子 ABC","version":0,"sections":[
+                  {"version":0,"markdown":"独立した説明","sources":[{"id":kept,"version":1}]},
+         {"id":copied,"version":0,"markdown":"別の説明","questions":["架空の識別子 ABC"],"sources":[{"id":kept,"version":1}]},
+         {"id":derived,"version":0,"markdown":"派生した説明","requires":[{"id":copied,"version":1}]}]}
+    ]));
+    cli(
+        &dir,
+        &["wiki-publish"],
+        Some(&json!({"topic":"camera-a",
+        "markdown":"別の説明","questions":["架空の識別子 ABC"],
+        "sources":[{"id":kept,"version":1}]})),
+    )
+    .unwrap();
+
+    let id = forgotten.as_str().unwrap();
+    let preview = run(&["forget", id, "--dry-run"]);
+    assert!(!preview.to_string().contains("架空の識別子"));
+    assert_eq!(preview["unpublished_wiki_topics"], json!(["camera-a"]));
+    let edits = preview["affected_wiki"].as_array().unwrap();
+    assert!(edits.iter().any(|e| e["id"] == page && e["version"] == 2));
+    assert!(
+        edits
+            .iter()
+            .any(|e| e["id"] == title_only && e["title_matches"] == true)
+    );
+    let erased = run(&["forget", id, "--reason", "試験", "--yes"]);
+    assert_eq!(preview["affected_wiki"], erased["affected_wiki"]);
+    let history = run(&["wiki-history", &page]);
+    assert_eq!(history["editions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        history["editions"][0]["page"]["sections"][0]["markdown"],
+        "無関係な旧版"
+    );
+    let surviving = run(&["wiki-history", &title_only]);
+    assert_eq!(surviving["editions"].as_array().unwrap().len(), 1);
+    assert_eq!(surviving["editions"][0]["page"]["title"], "");
+    assert_eq!(
+        surviving["editions"][0]["page"]["sections"][0]["markdown"],
+        "独立した説明"
+    );
+    assert!(!surviving.to_string().contains("派生した説明"));
+    assert_eq!(run(&["search", "架空の識別子"])["wiki"], json!([]));
+    assert_eq!(run(&["check", "--full"])["integrity"], "ok");
 }
 
 #[test]
@@ -1819,6 +1966,8 @@ fn entity_identification_is_reversible_and_independent_of_the_record() {
     };
     let a = camera();
     let b = camera();
+    let collision = edit(json!({"op":"alias_add","id":b,"version":1,"alias":"試作甲"})).unwrap();
+    assert!(collision.get("ambiguous_key").is_none());
     let mut req = json!({"request_id":Uuid::new_v4(),"mentions":["試作機"],"fact":{"text":"白色","source":{"kind":"statement","reference":"台帳1"}}});
     let saved = cli(&dir, &["record"], Some(&req)).unwrap();
     let id = saved["id"].as_str().unwrap();
@@ -1844,7 +1993,15 @@ fn entity_identification_is_reversible_and_independent_of_the_record() {
         "depth_requires_unique_entity"
     );
     assert_eq!(ambiguous["records"], json!([]));
-    edit(json!({"op":"rename","id":a,"version":1,"name":"試作甲"})).unwrap();
+    let renamed = edit(json!({"op":"rename","id":a,"version":1,"name":"試作甲"})).unwrap();
+    assert_eq!(
+        renamed["ambiguous_key"]["entities"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    edit(json!({"op":"alias_remove","id":b,"version":2,"alias":"試作甲"})).unwrap();
     assert_eq!(cmd(&["inspect", "試作甲"])["records"][0]["id"], id);
     assert_eq!(
         cmd(&["inspect", "試作機"])["entities"]
@@ -1854,9 +2011,16 @@ fn entity_identification_is_reversible_and_independent_of_the_record() {
         2
     );
 
+    edit(json!({"op":"alias_add","id":b,"version":3,"alias":"旧試験機"})).unwrap();
     let second = json!({"request_id":Uuid::new_v4(),"entity_ids":[b],"fact":{"text":"青色","source":{"kind":"statement","reference":"台帳2"}}});
     let second_id = cli(&dir, &["record"], Some(&second)).unwrap()["id"].clone();
-    edit(json!({"op":"merge","id":b,"version":1,"into":a,"reason":"同一と仮定"})).unwrap();
+    edit(json!({"op":"merge","id":b,"version":4,"into":a,"reason":"同一と仮定"})).unwrap();
+    let preview = cmd(&["forget", id, "--dry-run", "--audit-terms"]);
+    let terms = preview["audit_terms"].as_array().unwrap();
+    // This record links only to the root. A saved reference may still use the merged UUID.
+    assert!(terms.contains(&json!(b)));
+    assert!(terms.contains(&json!("試作機")));
+    assert!(terms.contains(&json!("旧試験機")));
     for key in [&a, &b] {
         let joined = cmd(&["inspect", key]);
         assert_eq!(joined["reference"]["key"], *key);
@@ -1866,7 +2030,7 @@ fn entity_identification_is_reversible_and_independent_of_the_record() {
         assert_eq!(joined["records"][1]["mentions"][0]["resolved_id"], a);
     }
     assert!(edit(json!({"op":"merge","id":a,"version":2,"into":b,"reason":"循環"})).is_err());
-    edit(json!({"op":"unmerge","id":b,"version":2,"reason":"製造番号が異なる"})).unwrap();
+    edit(json!({"op":"unmerge","id":b,"version":5,"reason":"製造番号が異なる"})).unwrap();
     assert_eq!(cmd(&["inspect", &b])["records"][0]["id"], second_id);
     let history = cmd(&["inspect", &a, "--history"]);
     assert_eq!(history["records"].as_array().unwrap().len(), 1);
@@ -1914,7 +2078,52 @@ fn many_to_many_links_survive_restore_and_forget_only_removes_exclusive_entities
     invalid["entity_ids"] = json!([shared, Uuid::new_v4()]);
     assert_eq!(
         cli(&dir, &["record"], Some(&invalid)).unwrap_err(),
-        "not_found"
+        format!(
+            "unknown_entity_id: {}",
+            invalid["entity_ids"][1].as_str().unwrap()
+        )
+    );
+    invalid["entity_ids"] = json!([shared, shared]);
+    assert_eq!(
+        cli(&dir, &["record"], Some(&invalid)).unwrap_err(),
+        format!("duplicate_entity_id: {shared}")
+    );
+    let preview = cli(&dir, &["forget", id, "--dry-run", "--audit-terms"], None).unwrap();
+    for term in [id, &private, &shared, "試験呼称", "共用端末"] {
+        assert!(
+            preview["audit_terms"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(term))
+        );
+    }
+    assert!(
+        !preview["audit_terms"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("移設"))
+    );
+    assert!(
+        cli(
+            &dir,
+            &["forget", id, "--audit-terms", "--yes", "--reason", "試験"],
+            None
+        )
+        .is_err()
+    );
+    assert!(
+        cli(
+            &dir,
+            &["forget", id, "--dry-run", "--audit-terms", "--audit-terms"],
+            None
+        )
+        .is_err()
+    );
+    assert!(
+        cli(&dir, &["forget", id, "--dry-run"], None)
+            .unwrap()
+            .get("audit_terms")
+            .is_none()
     );
     invalid["entity_ids"] = json!([]);
     invalid["aliases"] = json!(["未分類"]);
@@ -2000,7 +2209,8 @@ fn schema_five_restore_does_not_infer_entities_or_change_legacy_receipt_digests(
         [Sha256::digest(old.as_bytes()).to_vec()],
     )
     .unwrap();
-    dreaming::finish(&mut db, "local", 0, 1).unwrap();
+    let batch = dreaming::changes(&db).unwrap();
+    dreaming::finish(&mut db, "local", 0, 1, batch["token"].as_str().unwrap()).unwrap();
     drop(db);
     let snap = cli(root.path(), &["backup"], None).unwrap();
     cli(
@@ -2056,7 +2266,10 @@ fn exact_topic_lookup_survives_entity_name_collision_and_correction_reidentifies
         "entity_ids":[Uuid::new_v4()]});
     assert_eq!(
         cli(&dir, &["correct"], Some(&correction)).unwrap_err(),
-        "not_found"
+        format!(
+            "unknown_entity_id: {}",
+            correction["entity_ids"][0].as_str().unwrap()
+        )
     );
     assert_eq!(run(&["inspect", aid], None)["records"][0]["version"], 1);
     correction["entity_ids"] = json!([bid]);
@@ -2823,7 +3036,7 @@ fn independent_reviews_hide_stale_material_and_reject_replayed_work() {
     };
     let x = save("inference");
     let y = save("observation");
-    run(&["finish-dream", "0", "2"]);
+    finish_changes(&dir, &changes(&dir)).unwrap();
     let draft = json!({"pages":[{"title":"野外の比較","version":0,"sections":[{"version":0,
         "markdown":"推論の要約","questions":["雨天も可能か"],"sources":[{"id":x,"version":1}]}]}]});
     cli(&dir, &["wiki-edit"], Some(&draft)).unwrap();
@@ -2984,7 +3197,7 @@ fn restoring_schema_eight_adds_empty_reviews_and_preserves_daily_progress() {
         "text":"移行試験","source":{"kind":"observation","reference":"架空の資料"}}})),
     )
     .unwrap();
-    cli(&old, &["finish-dream", "0", "1"], None).unwrap();
+    finish_changes(&old, &changes(&old)).unwrap();
     rusqlite::Connection::open(old.join("irminsul.sqlite3"))
         .unwrap()
         .execute_batch(

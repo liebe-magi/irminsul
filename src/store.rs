@@ -15,6 +15,10 @@ pub enum Error {
     DepthRequiresEntity,
     #[error("wiki_requires_current_lookup")]
     WikiRequiresCurrent,
+    #[error("unknown_entity_id: {0}")]
+    UnknownEntity(Uuid),
+    #[error("duplicate_entity_id: {0}")]
+    DuplicateEntity(Uuid),
     #[error("not_found")]
     Missing,
     #[error("version_conflict")]
@@ -42,7 +46,7 @@ pub enum Error {
 }
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
-pub const SCHEMA: i64 = 9;
+pub const SCHEMA: i64 = 10;
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// DB ヘッダを書き換えずに接続オプション（待機時間と外部キー制約）だけを設定する。
@@ -115,6 +119,9 @@ pub fn migrate(db: &mut Connection) -> Result<()> {
         CREATE INDEX memory_duplicates ON memories(searchable) WHERE NOT withdrawn;
         PRAGMA user_version = 9;",
         )?;
+    }
+    if version < 10 {
+        tx.execute_batch(include_str!("dreaming_sequence.sql"))?;
     }
     tx.commit()?;
     enable_wal(db)?;
@@ -289,13 +296,18 @@ fn load_claim_salt(tx: &Connection) -> Result<Option<Vec<u8>>> {
     if !exists {
         return Ok(None);
     }
-    Ok(tx
+    let salt = tx
         .query_row(
-            "SELECT value FROM forget_meta WHERE key='claim_salt'",
+            "SELECT CASE WHEN typeof(value)='blob' AND length(value)=32 THEN value END
+             FROM forget_meta WHERE key='claim_salt'",
             [],
-            |r| r.get::<_, Vec<u8>>(0),
+            |r| r.get::<_, Option<Vec<u8>>>(0),
         )
-        .optional()?)
+        .optional()?;
+    match salt {
+        Some(None) => Err(Error::MissingSalt),
+        row => Ok(row.flatten()),
+    }
 }
 
 fn ensure_claim_salt(tx: &Connection) -> Result<Vec<u8>> {
@@ -334,7 +346,7 @@ pub(crate) fn wiki_markdown_hash(salt: &[u8], topic: &str, normalized_markdown: 
 }
 
 /// forgotten_claims に既存行があるのにソルトが無い場合は fail-closed で拒否する。
-fn require_salt_if_forgotten(tx: &Connection) -> Result<Option<Vec<u8>>> {
+pub fn require_salt_if_forgotten(tx: &Connection) -> Result<Option<Vec<u8>>> {
     if let Some(salt) = load_claim_salt(tx)? {
         return Ok(Some(salt));
     }
@@ -681,9 +693,21 @@ const FORGET_NOT_DELETED: &[&str] = &[
     "共有資料の登録メタデータ（DB 内の documents / document_versions と sha256）",
     "作成済みのバックアップファイル（backups/ および外部保存先）",
     "wiki/・dreaming/ 配下のローカル作業ファイル",
-    "wiki_sources に紐づかない自由文の Wiki 言及（必要なら search で確認し wiki-unpublish で取り下げ）",
+    "引用や本文の完全一致で追跡できない Wiki の部分転記・言い換え",
     "P.A.I.M.O.N プロファイル内の索引・作業メモ・生成物、クライアントの標準メモリ・会話履歴",
 ];
+
+pub(crate) fn matches_wiki_text(
+    texts: &std::collections::BTreeSet<String>,
+    markdown: &str,
+) -> bool {
+    texts.contains(&normalize(markdown))
+        || markdown
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("# "))
+            .is_some_and(|heading| texts.contains(&normalize(heading)))
+}
 
 pub fn forget(
     db: &mut Connection,
@@ -692,6 +716,22 @@ pub fn forget(
     chain: bool,
     dry_run: bool,
     reason: Option<&str>,
+) -> Result<Value> {
+    forget_impl(db, actor, id, chain, dry_run, reason, false)
+}
+
+pub fn forget_audit_preview(db: &mut Connection, id: Uuid, chain: bool) -> Result<Value> {
+    forget_impl(db, "", id, chain, true, None, true)
+}
+
+fn forget_impl(
+    db: &mut Connection,
+    actor: &str,
+    id: Uuid,
+    chain: bool,
+    dry_run: bool,
+    reason: Option<&str>,
+    audit_terms: bool,
 ) -> Result<Value> {
     if !dry_run {
         check(reason.unwrap_or(""))?;
@@ -757,6 +797,9 @@ pub fn forget(
         )?]
     };
 
+    // プレビューも実行時と同じ忘却の前提条件を検査する。
+    let prior_salt = require_salt_if_forgotten(&tx)?;
+    let texts: std::collections::BTreeSet<String> = targets.iter().map(|t| t.2.clone()).collect();
     let target_ids: Vec<String> = targets.iter().map(|t| t.0.clone()).collect();
     let target_ids_json = serde_json::to_string(&target_ids)?;
     let removed_relations = crate::relations::forget_targets(&tx, &target_ids_json)?;
@@ -782,7 +825,24 @@ pub fn forget(
         }
     }
 
-    let affected = crate::articles::forget(&tx, &target_ids, &removed_relations, None)?;
+    // 旧形式の Wiki も本文または確認事項の完全一致を拾う。
+    {
+        let mut stmt =
+            tx.prepare("SELECT topic,markdown,questions FROM wiki_pages ORDER BY topic")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let topic: String = row.get(0)?;
+            let markdown: String = row.get(1)?;
+            let questions: Vec<String> = serde_json::from_str(&row.get::<_, String>(2)?)?;
+            if matches_wiki_text(&texts, &markdown)
+                || questions.iter().any(|q| texts.contains(&normalize(q)))
+            {
+                unpublished_wiki.push(topic);
+            }
+        }
+        unpublished_wiki.sort_unstable();
+        unpublished_wiki.dedup();
+    }
     // 影響を受ける dream_runs を列挙する。
     let affected_runs: Vec<(i64, String, String)> = {
         let mut stmt = tx.prepare(
@@ -799,8 +859,9 @@ pub fn forget(
     };
 
     if dry_run {
+        let affected = crate::articles::forget(&tx, &target_ids, &removed_relations, &texts, None)?;
         let affected_seqs: Vec<i64> = affected_runs.iter().map(|(seq, _, _)| *seq).collect();
-        return Ok(json!({
+        let mut preview = json!({
             "dry_run": true,
             "irreversible": true,
             "warning": "物理削除は不可逆で復旧できません。実行前に irminsul backup でバックアップを取得し、--reason には忘却対象の本文や固有名詞を書かないでください。",
@@ -812,19 +873,62 @@ pub fn forget(
             "unpublished_wiki_topics": unpublished_wiki,
             "affected_dream_runs": affected_seqs,
             "not_deleted": FORGET_NOT_DELETED
-        }));
+        });
+        if audit_terms {
+            // 本文を複製せず、忘却前に関連参照と表記を同じスナップショットから集める。
+            let mut stmt = tx.prepare(
+                "WITH target(id) AS (SELECT value FROM json_each(?1)),
+                 topics(topic) AS (SELECT topic FROM memories WHERE id IN target AND topic<>''),
+                 linked(id) AS (
+                    SELECT DISTINCT a.entity_id FROM assignments a JOIN mentions m ON m.id=a.mention_id
+                    WHERE m.memory_id IN target AND a.entity_id IS NOT NULL
+                 ),
+                 entities_used(id) AS (
+                    SELECT id FROM entity_roots
+                    WHERE root IN (SELECT root FROM entity_roots WHERE id IN linked)
+                 )
+                 SELECT id FROM target
+                 UNION SELECT topic FROM topics
+                 UNION SELECT alias FROM aliases WHERE topic IN topics
+                 UNION SELECT id FROM entities_used
+                 UNION SELECT name FROM entities WHERE id IN entities_used
+                 UNION SELECT alias FROM entity_aliases WHERE entity_id IN entities_used
+                 UNION SELECT id FROM mentions WHERE memory_id IN target
+                 UNION SELECT label FROM mentions WHERE memory_id IN target AND label IS NOT NULL"
+            )?;
+            let mut terms = stmt
+                .query_map([target_ids_json], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+            terms.extend(removed_relations);
+            terms.extend(unpublished_wiki);
+            for page in affected.as_array().into_iter().flatten() {
+                terms.extend(page["id"].as_str().map(str::to_owned));
+                terms.extend(
+                    page["sections"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned),
+                );
+            }
+            terms.retain(|term| !term.trim().is_empty() && !term.contains(['\0', '\r', '\n']));
+            preview["audit_terms"] = json!(terms);
+        }
+        return Ok(preview);
     }
 
     let reason = reason.expect("validated non-empty reason");
     // 既存の忘却ハッシュがあるのにソルトが欠損している場合は、新規ソルトを無言発行せず fail-closed で停止する。
-    let salt = match require_salt_if_forgotten(&tx)? {
+    let salt = match prior_salt {
         Some(existing) => existing,
         None => ensure_claim_salt(&tx)?,
     };
-    crate::articles::forget(
+    let affected = crate::articles::forget(
         &tx,
         &target_ids,
         &removed_relations,
+        &texts,
         Some((&salt, &now, actor)),
     )?;
     // 生存レコードの引用が混ざる Wiki も本文混入防止のためページごと取り下げ、

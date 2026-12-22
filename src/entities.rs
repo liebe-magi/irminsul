@@ -134,8 +134,27 @@ pub fn edit(db: &mut Connection, actor: &str, edit: Edit) -> Result<Value> {
         } => assign(&tx, actor, &mention_id.to_string(), version, None)?,
         Edit::Identify { groups } => identify(&tx, actor, groups)?,
         other => {
+            let edited_key = match &other {
+                Edit::Rename { name, .. } => Some(name_key(name)?),
+                Edit::AliasAdd { alias, .. } => Some(name_key(alias)?),
+                _ => None,
+            };
             let (id, version) = edit_entity(&tx, actor, other)?;
-            json!({"id":id,"version":version})
+            let mut result = json!({"id":id,"version":version});
+            if let Some(key) = edited_key {
+                let matches = candidates(&tx, &key, true)?;
+                let topics = tx
+                    .prepare(
+                        "SELECT topic FROM memories WHERE topic=?1
+                     UNION SELECT topic FROM aliases WHERE alias=?1 ORDER BY topic",
+                    )?
+                    .query_map([&key], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                if matches.len() > 1 || !topics.is_empty() {
+                    result["ambiguous_key"] = json!({"key":key,"entities":matches,"topics":topics});
+                }
+            }
+            result
         }
     };
     tx.commit()?;
@@ -295,6 +314,12 @@ pub(crate) fn attach(
     mentions: &[String],
     ids: &[Uuid],
 ) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for id in ids {
+        if !seen.insert(*id) {
+            return Err(Error::DuplicateEntity(*id));
+        }
+    }
     for name in mentions {
         check(name)?;
         add_mention(db, actor, memory, Some(name), None)?;
@@ -327,14 +352,14 @@ fn assign(
     version: i64,
     entity: Option<Uuid>,
 ) -> Result<Value> {
-    let entity = entity.map(|e| e.to_string());
-    if let Some(target) = &entity
+    if let Some(target) = entity
         && !db
             .prepare("SELECT 1 FROM entities WHERE id=?1")?
-            .exists([target])?
+            .exists([target.to_string()])?
     {
-        return Err(Error::Missing);
+        return Err(Error::UnknownEntity(target));
     }
+    let entity = entity.map(|e| e.to_string());
     if version != 0 {
         let (current, old): (i64, Option<String>) = db
             .query_row(

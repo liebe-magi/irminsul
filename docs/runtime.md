@@ -1,6 +1,6 @@
 # 実行方式と検証計画
 
-現行の v0.4.0 開発版の操作と従来の検証計画を第4節までにまとめる。起動手順は [README](../README.ja.md) を参照。[次期基本設計](DESIGN.md)に向けた変更は[第5節](#5-次期設計への移行と検証)で扱う。第5段階の想起と連携までスキーマ 9 で実装済み。
+現行の v0.4.0 開発版の操作と従来の検証計画を第4節までにまとめる。起動手順は [README](../README.ja.md) を参照。[次期基本設計](DESIGN.md)に向けた変更は[第5節](#5-次期設計への移行と検証)で扱う。現行スキーマは 10。
 
 ## v0.4.0 開発版の実装範囲
 
@@ -19,7 +19,7 @@
 
 1. 既存のサーバーを停止し、全操作を許可できる接続元を確認する。許可できない接続元は HTTP の登録から外す。stdio では該当クライアントからの起動とデータディレクトリへのアクセスを許可しない。
 2. `stdio.json` は `name` だけのオブジェクト、`agents.json` は `name` と `token` だけのオブジェクトの配列にし、権限を `0600` にする。記録者名は引き継ぐ。
-3. 旧スキーマの既存 DB に対しては、CLI・MCP ともに自動更新を行わず起動を止める。新版 CLI で `backup` を取得し、`restore` で新しいディレクトリへコピー側だけをスキーマ 9 に更新して移行する。
+3. 旧スキーマの既存 DB に対しては、CLI・MCP ともに自動更新を行わず起動を止める。新版 CLI で `backup` を取得し、`restore` で新しいディレクトリへコピー側だけをスキーマ 10 に更新して移行する。
 
 ### 公式 Skill の配信
 
@@ -55,17 +55,17 @@ Paimon の有無で返す記録や Wiki の扱いは変わらない。連携試�
 
 `state: resolved` は参照が解決できたことだけを示す。記録の有効時点、ページと節の状態、推論、未反映記録、未解決の問いを別々に確認する。同名の対象や旧分類が重なる `ambiguous` では `entities` と `reference.topics` を区別する。従来のトピック一致分が `records` に返っても全候補に共通する事実としない。`not_found` は未知・忘却済み・廃止済みの区別をしない。接続エラーとは区別し、古い作業メモから復元しない。
 
-ページ・節を直接取得すると、同じ読み取りトランザクションで `evidence` に原記録を付ける。ページは有効な全節、節はその節だけを起点に関係・前提節も含む根拠を辿り、引用版と一致して通常取得可能な記録を ID・版ごとに一度返す。終了した期間の原文が必要なら引用 ID で適切な時点を指定する。別の節が有効でも指定した節が失効していれば `evidence` は空。転送先を自動選択しない。
+ページ・節を直接取得すると、同じ読み取りトランザクションで `evidence` に原記録を付ける。ページは有効な全節、節はその節だけを起点に関係・前提節も含む根拠を辿り、引用版と一致して通常取得可能な記録を ID・版ごとに一度返す。終了した期間の原文が必要なら引用 ID で適切な時点を指定する。別の節が有効でも指定した節が失効していれば `evidence` は空。単件取得では移転先の候補を返す。
 
-例として、索引で確認した節 UUID を `memory_get` の `{"key":"<節UUID>"}` か `irminsul remote inspect '<節UUID>'` に渡す。`reference.page_id` で所属ページを選び、節 ID と版、`evidence[].fact.source`、時点、`questions` と `unreflected` を確認する。ページ・節に `at` や `history` を付けると `wiki_requires_current_lookup`、一意の対象以外に `depth` を付けると `depth_requires_unique_entity` になる。該当する原記録や対象を選んで再照会する。
+例として、索引で確認した節 UUID を `memory_get` の `{"key":"<節UUID>"}` か `irminsul remote inspect '<節UUID>'` に渡す。`reference.page_id` で所属ページを選び、節 ID と版、`evidence[].fact.source`、時点、`questions` と `unreflected` を確認する。ページ・節の UUID に `at` や `history` を付けると `wiki_requires_current_lookup`、一意の対象以外に `depth` を付けると `depth_requires_unique_entity` になる。該当する原記録や対象を選んで再照会する。
 
 ### 既知の参照の一括取得
 
-MCP の `memory_get_many` に `{"keys":["camera-a","trip-kit"]}` を渡す。JSON API では `{"operation":"get_many","arguments":{"keys":["camera-a","trip-kit"]}}`、CLI では `irminsul inspect-many camera-a trip-kit` または `irminsul remote inspect-many camera-a trip-kit`。対応前のサーバーでは単件取得を使う。
+MCP の `memory_get_many` に `{"keys":["camera-a","trip-kit"]}` を渡す。JSON API では `{"operation":"get_many","arguments":{"keys":["camera-a","trip-kit"]}}`、CLI では `irminsul inspect-many camera-a trip-kit` または `irminsul remote inspect-many camera-a trip-kit`。MCP のツール一覧に `memory_get_many` がなければ `memory_get` を使う。JSON API・リモート CLI では配備先が `get_many` をサポートするか確認し、未対応なら `get`・`remote inspect` を使う。
 
 - 入力は重複を含めて1〜16件。空白だけのキーや範囲外の件数は全体を拒否する。通常取得専用で、時点・履歴・探索段数を指定する場合は単件取得を使う。
 - 一つの読み取りトランザクションと判定時刻 `as_of` を共有する。`results` は正規化した `key` の初出順に各1件、続いて自動取得分を返す。各項目の `reference` は単件と同じ。未知・忘却済みはともに `not_found` で他のキーに影響しない。
-- `inactive` の現行 ID または `redirect` の移転先が一つなら `next_key` で次の結果を示す。既出キーは再利用し、入力込み64件に達して未取得なら `follow_limit: true` を付ける。複数候補は自動選択せず、`current_ids`、`redirect_targets`、同名候補を照合して必要分だけ追加取得する。関連リンクは自動巡回しない。
+- `inactive` の現行 ID または `redirect` の移転先が一つなら `next_key` で次の結果を示す。既出キーは再利用し、入力込み64件に達して一意の次候補が未取得なら `follow_limit: true` を付ける。複数候補は自動選択せず、`current_ids`、`redirect_targets`、同名候補を照合して必要分だけ追加取得する。関連リンクは自動巡回しない。
 - `record_ids`（直接一致）、`evidence_ids`（ページ・節の有効な根拠）、`wiki_ids`（関連ページ）を応答直下の `records` と `wiki` の ID 別オブジェクトで引く。ページの未反映記録も `unreflected_ids` で引く。同じ ID の現行版は一度だけ収録し、根拠と未反映記録を区別する。失効した節は後続記録があっても復活させない。
 
 ### 対象の同定
@@ -99,6 +99,8 @@ MCP の `memory_get_many` に `{"keys":["camera-a","trip-kit"]}` を渡す。JSO
 | `assign` / `unassign` | `mention_id`、言及の `version`、同定時は `entity_id` | 言及を同定・付け替え・解除 |
 
 対象、言及、記録の版は独立。対象の改名・統合理由と解除履歴はローカル DB の `entity_events` で確認できる。対象の整理は記録の版、既存の再送控え、Dreaming の差分位置を変えない。忘却時は[対象と紐付けの削除範囲](memory.md#4-訂正の反映と忘却)も確認する。
+
+対象の改名・別名追加で同名の別対象や従来のトピック／別名と衝突した場合、編集結果の `ambiguous_key` にキーと候補（`entities`、`topics`）が付く。次の取得では対象 UUID で選ぶ。記録や訂正の `entity_ids` に存在しない対象または重複した UUID があれば、操作全体を拒否し、MCP と JSON API は `unknown_entity_id` または `duplicate_entity_id` と該当する `entity_id` を返す。JSON API のステータスは順に 404 と 400。
 
 ### 対象間の関係
 
@@ -214,12 +216,16 @@ MCP の `memory_get_many` に `{"keys":["camera-a","trip-kit"]}` を渡す。JSO
 | `wiki-publish` | 標準入力から1ページの JSON（任意の `expected_published_at` による楽観ロック対応）を受け取り、登録版と索引を更新。忘却により取り下げた Wiki の `markdown` または全体と同一内容の再登録は `forgotten_claim` で拒否（別表現への書き換え転記は対象外） |
 | `wiki-unpublish <topic>` | 被リンクのない旧形式の登録版を取り下げる。原記録と作業ファイルは維持 |
 | `dream-lock [--ttl <sec>]` / `--renew <token>` / `dream-unlock <token> \| --force [--allow-active]` | 同一端末・同一 OS ユーザー内での Dreaming 同士の重複を防ぐ任意協力ロック（`dreaming/` への `flock` で全操作を直列化、TTL 1〜604800 秒・既定 1800 秒、`--renew` は `Active` のみで取得から最大 24 時間まで）。失効時は `reclaimed: true` 付きで自動回収（旧形式ロックは `acquired_at`＋既定 TTL で推定）。有効期限内ロックへの素の `--force` は拒否し、`--force` は失効・破損・読取不能ロック回収用とする（緊急時は `--force --allow-active` で警告付き解放）。日常の MCP・CLI 書き込みはブロックしない |
-| `finish-dream <after> <through>` | 確認した範囲の終端、実行者、完了時刻を DB に残す（実件数で検証。途中の忘却で `through` 自体が消えた場合は `changes` を再取得する）。記憶の変更は発生しない |
-| `forget <id> [--chain] [--dry-run] [--reason <text> --yes]` | 本人承認に基づく不可逆な物理削除（復旧不可。事前に `backup` と `--dry-run` を推奨し、本実行は `--reason` と `--yes` が必須）。本文・履歴・FTS5・引用 Wiki・再送控えを消去し、DB 固有ソルト付きハッシュで復活を防ぐ。他接続競合で `VACUUM` できない場合は `compacted: false` と警告を返す。`--reason` には忘却対象の本文や固有名詞を書かない |
-| `check [--full]` | スキーマ、主要な表・列・トリガー、SQLite の整合性と外部キーを検査。`--full` で一時コピーに対する FTS5 整合性も検証。`forget_meta` 表欠損時は `forget_meta_missing: true`（`backup`→`restore` で修復可）、忘却履歴あり＋ソルト欠損時は `claim_salt_missing: true`（`missing_claim_salt` 停止状態のため事前バックアップから復元要）を返す |
+| `finish-dream <after> <through> <token>` | 確認した範囲の終端、実行者、完了時刻を DB に残す。差分取得時の `token` と現在の範囲が一致する場合のみ完了する。記憶の変更は発生しない |
+| `forget <id> [--chain] [--dry-run [--audit-terms]] [--reason <text> --yes]` | 本人承認に基づく不可逆な物理削除（復旧不可。事前に `backup` と `--dry-run` を推奨し、本実行は `--reason` と `--yes` が必須）。本文・履歴・FTS5・引用 Wiki・再送控えを消去し、DB 固有ソルト付きハッシュで復活を防ぐ。他接続競合で `VACUUM` できない場合は `compacted: false` と警告を返す。`--reason` には忘却対象の本文や固有名詞を書かない |
+| `check [--full]` | スキーマ、主要な表・列・トリガー、SQLite の整合性と外部キーを検査。`--full` で一時コピーに対する FTS5 整合性も検証。`forget_meta` 表欠損時は `forget_meta_missing: true`（`backup`→`restore` で修復可）、ソルトの異常時は `missing_claim_salt` で失敗する |
 | `backup [--output <path>]` / `restore` | 下記の DB スナップショットの作成（任意出力先指定可）と新規ディレクトリへの復元 |
 
+Paimon の残存点検に使う場合は、忘却前に `irminsul forget <記録ID> --dry-run --audit-terms` の JSON を `paimon --dir <プロファイル> audit --forget-preview` へパイプする。必要なら両方のコマンドに通常どおりデータディレクトリや点検条件を指定する。関連する名前・別名・言及・UUID を `audit_terms` に含む（統合済みの対象では同じ統合先に解決する元の UUID・名前・別名も含む）ため、出力は非公開のプロファイル点検に限って扱う。検索語は1行の表記に限り、本文・言い換えの点検に必要な語は Paimon 側で補う。
+
 **差分を失わないための規則**　スキーマ 2 で導入した `dream_changes` に記録の追加と版の更新をトリガーで記録する。訂正では元の記録の更新と新しい記録の追加が別々に並ぶ。スキーマ 1 から移行したときは既存の各記録の最新版を一度ずつ登録する。過去の撤回理由は引き続き履歴から取得する。原資料・対象・関係・Wiki の編集や登録だけでは変更一覧に載らない。未反映の判定は整理の完了位置から独立している。変更が空でも索引で失効ページや移行時の未登録トピックを確認できる。
+
+スキーマ 10 では移行時に既存の変更番号と完了位置を保持し、以後は削除された変更番号を再利用しない。`changes --since-last-dream` は未処理の変更があるときに `after`・`through` と一緒に `token` を返す。`finish-dream` に三つとも渡す。範囲内で忘却やトピック改名が行われた場合や、他の実行が完了位置を進めた場合は `version_conflict` になる。差分を再取得して確認する。範囲より後に追記された変更は次回に残る。移行前から走っている Dreaming は移行前に終了し、定期タスクの呼び出しもトークン付きに更新する。
 
 **ページの登録**　[README の例](../README.ja.md#wiki-を登録して検索する例fish--jq)のように、`topic`、`markdown`、`sources`、任意の `questions`（文字列の配列）を渡す。ローカルの書き込み操作には `stdio.json` が必要。引用の ID は重複不可で、対象トピックの記録を最低1件含める。過去の説明には終了した記録の最新版も使える。存在しない記録、古い版、撤回済み・開始前の記録は `version_conflict` になる。本文・確認事項・引用・全文索引は一括で置換する。
 
@@ -227,7 +233,7 @@ MCP の `memory_get_many` に `{"keys":["camera-a","trip-kit"]}` を渡す。JSO
 
 ### 構造点検と長期考察
 
-スキーマ 9 ではローカル CLI に二つの点検を追加した。差分照合の `changes` と `finish-dream` は従来どおり使える。三つの完了位置は独立しており、点検や Wiki の更新だけで記録の差分は生じない。
+スキーマ 9 ではローカル CLI に二つの点検を追加した。差分照合は `changes` と `finish-dream` で行う。三つの完了位置は独立しており、点検や Wiki の更新だけで記録の差分は生じない。
 
 - `irminsul dream-review structure` は統合先の対象、非撤回記録、公開ページを種別ごとに ID 順で返す。対象の `records` は統合元を含む関連記録数。`same_name` と `same_text` は正規化した名前・本文が一致する候補 ID。出典や時点が異なるため自動統合しない。記録の `isolated` は対象、旧分類、関係、ページのいずれにも結び付かない場合、ページではリンク・被リンク・移動先がすべて空の場合に真。
 - `irminsul dream-review reflection` は非撤回記録を記録時刻・ID 順で、次に公開ページを ID 順で返す。発生時刻・有効期間は別途照合する。原記録の `fact.source.kind`、関係の `basis` と状態、ページの引用の `kind` を保持する。比較や反例の選択はエージェントが行い、本人申告を自動生成しない。
@@ -264,7 +270,11 @@ MCP の `memory_get_many` に `{"keys":["camera-a","trip-kit"]}` を渡す。JSO
 
 ### DB のバックアップと復元
 
-`backup` はスキーマ 1〜9 に対応する。SQLite のオンラインバックアップ API で一時ファイルに複製し、整合性・外部キー・資料の引用先・FTS5 索引と正本の一致を確認してから `backups/` に公開する。`restore <バックアップ> <新規ディレクトリ> <記録者名>` はコピー側だけを現行スキーマに更新する。既存のディレクトリへの復元は拒否する。
+`backup` はスキーマ 1〜10 に対応する。SQLite のオンラインバックアップ API で一時ファイルに複製し、整合性・外部キー・資料の引用先・FTS5 索引と正本の一致を確認してから `backups/` に公開する。`restore <バックアップ> <新規ディレクトリ> <記録者名>` はコピー側だけを現行スキーマに更新する。既存のディレクトリへの復元は拒否する。
+
+`backup` の JSON にはファイルパス `backup`、`schema`、公開したファイルの `sha256`、DB に含まれないものの案内を返す。別媒体への転送時は JSON の控えも保存し、復元前に `shasum -a 256 <バックアップファイル>` でファイルと控えを照合する。復元コマンドは SQLite の整合性を検査する。
+
+忘却済みの主張があるのにソルトが欠けている場合や、保存されたソルトの形式が不正な場合は、`check`、`backup`、`restore`、`forget --dry-run` が `missing_claim_salt` で失敗する。異常な DB を正常なバックアップや復元先として公開しない。復旧には忘却控えとソルトが揃った事前バックアップを使い、古い世代を使う際は以後の変更と忘却を照合する。忘却済みの主張がなく、旧 DB に `forget_meta` 表だけが欠けている場合は復元時に補える。
 
 DB には履歴、対象・言及・紐付け、再送用の応答、整理の完了位置、登録した Wiki 本文・確認事項・根拠・索引、資料の保管先・各版のハッシュ・確認状況も含まれる。原本、作業用 Markdown、作業報告、保留ファイル、認証設定、実行ファイルは含まれない。復元先は新しいローカル用の設定と Skill で初期化する。作業ファイルは別途保全し、復元した DB の版と突き合わせる。端末障害に備えるにはバックアップを別の保存先にも保管する。
 
@@ -284,7 +294,7 @@ Tailscale Serve などのリバースプロキシが外部の `Host` を転送�
 
 1. サーバーのデータディレクトリに通常の HTTP 用 `agents.json` を用意する。接続元ごとに十分にランダムなトークンを登録し、秘密を安全に配布する。保護対象や利用者が異なる環境はそれぞれ別のデータディレクトリと認証設定を使う。
 2. サーバー上で `irminsul --http --api --listen 127.0.0.1:8765 <データディレクトリ>` を実行する。既存の `/mcp` と同じ待ち受けに `/api/v1/memory` を追加する。`--api` を指定しない場合、JSON API は無効。
-3. 接続を許可したネットワークの HTTPS リバースプロキシからループバックへ転送する。例として、[Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve) が利用できる環境で `tailscale serve --bg 8765` を実行し、表示された HTTPS のホスト名を使う。この例では MCP と JSON API の両方が tailnet 内で公開される。ネットワークの接続範囲を制限し、プロキシのログに Authorization ヘッダーや本文を残さない。
+3. 接続を許可したネットワークの HTTPS リバースプロキシからループバックへ転送する。例として、[Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve) が利用できる環境で `tailscale serve --bg 8765` を実行し、表示された HTTPS のホスト名を使う。この構成では MCP と JSON API の両方が tailnet 内で公開される。ネットワークの接続範囲を制限し、プロキシのログに Authorization ヘッダーや本文を残さない。
 4. クライアントに Irminsul バイナリと [ローカル用 Skill](../.agents/skills/irminsul-remote/SKILL.md) を配置する。対応するクライアントの Skill フォルダに `irminsul-remote/SKILL.md` としてコピーし、`irminsul skill check <SKILL.md のパス> remote` で版を確認できる。
 5. クライアントのエージェントが起動する環境で `IRMINSUL_REMOTE_URL` に HTTPS のオリジン（例 `https://memory.example.net`）、`IRMINSUL_REMOTE_TOKEN_FILE` にトークン1件を保存した通常ファイル（権限 `0600`）のパスを指定する。認証情報を URL やコマンド引数に載せない。
 
@@ -296,7 +306,7 @@ JSON API は Bearer 認証を使い、`POST /api/v1/memory` に `Content-Type: a
 {"operation":"get","arguments":{"key":"camera-a"}}
 ```
 
-`operation` は `search`、`get`、`get_many`、`record`、`correct` のいずれか。`arguments` は対応する下記 MCP ツールと同じ。成功時の本文はツールの構造化結果と同じ JSON。エラーは HTTP ステータスで区別し、アプリケーションのエラーでは `{"error":"version_conflict"}` のようにコードを返す。書き込みの応答を失った場合に再送するなら、元の JSON と `request_id` を使う。認証された接続元が記録者となり、5操作のアクセス範囲は MCP と共通。Dreaming 用の管理操作、原本の読み出し、物理削除は JSON API の対象外。
+`operation` は `search`、`get`、`get_many`、`record`、`correct` のいずれか。`arguments` は対応する下記 MCP ツールと同じ。成功時の本文はツールの構造化結果と同じ JSON。エラーは HTTP ステータスと `error` のコードで区別する。対象 UUID のエラーには `entity_id` も付く。書き込みの応答を失った場合に再送するなら、元の JSON と `request_id` を使う。認証された接続元が記録者となり、5操作のアクセス範囲は MCP と共通。Dreaming 用の管理操作、原本の読み出し、物理削除は JSON API の対象外。
 
 ### MCP と JSON API が共有する記憶操作
 
@@ -365,7 +375,7 @@ CLIのオプションは開発機のヘルプで確認した。実際の無人�
 
 ## 5. 次期設計への移行と検証
 
-第1段階をスキーマ 6、第2段階をスキーマ 7、第3段階をスキーマ 8、第4段階をスキーマ 9 で実装した。第5段階ではスキーマ 9 のまま参照先の解決と根拠の取得を追加した。実装単位は[記憶のモデル](memory.md)の責務に沿って分ける。段階ごとに架空データを使い、旧版に対して維持する挙動と、新たに可能になる操作を確認する。
+第1段階をスキーマ 6、第2段階をスキーマ 7、第3段階をスキーマ 8、第4段階をスキーマ 9 で実装した。第5段階ではスキーマ 9 のまま参照先の解決と根拠の取得を追加した。スキーマ 10 では日常の Dreaming の差分確認にトークンを導入した。実装単位は[記憶のモデル](memory.md)の責務に沿って分ける。段階ごとに架空データを使い、旧版に対して維持する挙動と、新たに可能になる操作を確認する。
 
 ### 実装順と合格条件
 

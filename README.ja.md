@@ -8,7 +8,7 @@
 
 Irminsul（世界樹）は、一人の利用者が複数の AI エージェント（Codex・Claude Code・Antigravity・T3 Code 等）と共有する長期記憶の正本です。Rust と SQLite で動作するローカルの **MCP サーバー** および **CLI** を提供します。
 
-> **現在のステータス**：v0.4.0（スキーマ 9）。ローカル環境での実運用に対応しています（リモート公開や会話ログの自動取り込みは未対応）。ライセンスは `MIT OR Apache-2.0` です。
+> **現在のステータス**：v0.4.0（スキーマ 10）。ローカル環境での実運用に対応しています（リモート公開や会話ログの自動取り込みは未対応）。ライセンスは `MIT OR Apache-2.0` です。
 
 ---
 
@@ -192,7 +192,7 @@ irminsul remote search 'カメラ'
 | `irminsul record` / `correct` | MCP と同じ JSON 引数を標準入力から読み込み、記録・訂正する |
 | `irminsul dream-review structure` / `irminsul dream-review reflection` | 変更がないときも[構造点検と長期考察](docs/runtime.md#構造点検と長期考察)を個別に再開する |
 | `irminsul finish-review <mode> <token>` | 結果と保留理由を記録してから確認範囲を確定する |
-| `irminsul changes --since-last-dream` / `finish-dream <after> <through>` | 前回 Dreaming 以降の未整理変更を取得し、確認完了位置を進める |
+| `irminsul changes --since-last-dream` / `finish-dream <after> <through> <token>` | 前回 Dreaming 以降の未整理変更を取得し、確認完了位置を進める |
 | `irminsul dream-lock [--ttl <s> \| --renew <token>]` / `dream-unlock` | Dreaming の任意協力ロックを取得・延長・解放する |
 | `irminsul source-register` / `source-index` / `source-read` / `source-finish` | `sources/` 配下の原資料を版管理し、確認完了を記録する |
 | `irminsul wiki-edit` / `wiki-history <ページID>` | [複数ページと節](docs/runtime.md#wiki-と未反映の記憶)の一括公開・編集履歴の確認。`inspect` でページ・節の UUID からリンクと被リンクを辿れる |
@@ -274,6 +274,8 @@ irminsul --dir "$work/restored" check --full
 ---
 
 ## 開発とテスト
+
+開発中の変更は `develop` に push します。変更がまとまったら `develop` から `main` へのプルリクエストを作成し、レビューとテストを経てマージします。本番には `main` から反映します。
 
 テストは一時 DB とループバックの空きポートのみを使用します。外部のエージェントや API キーは不要です。
 

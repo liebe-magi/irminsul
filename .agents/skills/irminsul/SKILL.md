@@ -31,11 +31,12 @@ description: Irminsul（世界樹）で利用者の過去の出来事、所有�
 
 ### 保存した参照先を開く
 
-- 質問に必要な既知のキーが複数あれば、例えば `memory_get_many` に `{"keys":["camera-a","trip-kit"]}` を渡す。1〜16件の通常取得に限り、索引全体は送らない。未対応なら単件取得する。
-- 一括取得では `results` の `key` と `reference` を確認し、`next_key` は同じ結果一覧で引く。`record_ids`（直接一致）と `evidence_ids`（根拠）は `records`、`wiki_ids` は `wiki` を ID で引く。ページの `unreflected_ids` も `records` で確認する。取得済みの後続は取り直さず、分割先や同名候補、`follow_limit` で未取得の先だけ必要に応じて追加照会する。
+- 質問に必要な既知のキーが複数あれば、例えば `memory_get_many` に `{"keys":["camera-a","trip-kit"]}` を渡す。1〜16件の通常取得に限り、索引全体は送らない。接続先のツール一覧に `memory_get_many` がなければ `memory_get` を使う。
+- 一括取得は一意の後続記録・移転先を自動で取得する。`results` の `key` と `reference` を確認し、`next_key` は同じ結果一覧で引く。`record_ids`（直接一致）と `evidence_ids`（根拠）は `records`、`wiki_ids` は `wiki` を ID で引く。ページの `unreflected_ids` も `records` で確認する。取得済みの後続は取り直さず、分割先や同名候補、`follow_limit` で未取得の先だけ必要に応じて追加照会する。
 - 参照条件と一緒に、現在の状態には対象 UUID、比較や手順にはページ UUID、特定の説明には節 UUID、当時の根拠には記録 UUID を残す。Paimon は任意。従来のトピックも使える。既知の ID は `memory_get` で通常取得する。
 - `reference.kind` と `state` を確認する。`resolved` は参照成功であり、根拠の有効性は別に確認する。`ambiguous` は `entities` と `reference.topics` の候補を混ぜない。統合された対象は元の UUID を残す。`inactive` の記録は未取得の `reference.current_ids` を取得して出典と時点を確かめる。元の ID を現行記録と読み替えない。
 - ページ・節は `reference.page_id` が現在の所属先。`redirect` は移動先を選ぶ。`stale` は古い説明を採用しない。`evidence` にある原記録を ID と版で照合し、同じ根拠を重複して数えない。未反映記録と問いも確認する。ページ・節に時点や履歴を指定せず、対象や原記録で調べる。探索段数は一意な対象だけに指定する。
+- `wiki_requires_current_lookup` ならページ・節 UUID は通常取得し、時点や履歴は対象・原記録に切り分ける。トピックなどで時点・履歴を照会した場合は記録だけを読み、Wiki は通常取得する。`depth_requires_unique_entity` なら候補を照合して対象 UUID を指定する。
 - `not_found` だけで削除と断定しない。接続失敗なら未確認と伝える。旧サーバーで `reference` がなければ、既知の対象・トピックや引用 ID を個別に照合し、解決できない参照は保留する。
 
 ### Wiki を辿る（スキーマ 8 以降）
@@ -76,7 +77,11 @@ description: Irminsul（世界樹）で利用者の過去の出来事、所有�
 
 ### 対象の指定（スキーマ 6 以降）
 
-`topic` は任意の従来分類。`aliases` は分類がある場合のみ使う。分類やページを作らずに記録できる。未確定の呼称は `mentions`、確認した対象 UUID は `entity_ids` へ別々に指定する。どちらも省略可。次は架空の登録例。
+`topic` は任意の従来分類。`aliases` は分類がある場合のみ使う。分類やページを作らずに記録できる。未確定の呼称は `mentions`、確認した対象 UUID は `entity_ids` へ別々に指定する。どちらも省略可。
+
+`unknown_entity_id` なら返された UUID を照会し直し、対象を特定できなければ未確定の呼称を `mentions` に残す。`duplicate_entity_id` なら該当 UUID の重複を取り除く。エラー時は書き込み全体が取り消される。入力を修正して送る場合は新しい `request_id` を使う。
+
+架空の登録例を示す。
 
 ```json
 {"request_id":"086c4ae4-1a26-411e-ab76-2c16c1d78ca2","mentions":["試作機"],"fact":{"text":"試作機を購入した","source":{"kind":"statement","reference":"試験会話1"}}}
@@ -205,3 +210,5 @@ description: Irminsul（世界樹）で利用者の過去の出来事、所有�
 ### 物理削除（明示的な忘却）について
 
 `memory_correct` の `retract` は履歴に原文が残る論理撤回であり、物理削除ではない。履歴ごと物理削除したい依頼を受けた場合は、MCP ツールからは実行できない旨を伝え、本人がローカル環境で事前バックアップ（`irminsul backup`）と `--dry-run` 確認のうえ `irminsul forget ... --reason <理由> --yes` を実行するよう案内する。`forget` は不可逆で `restore` では戻せず、`--reason` に忘却対象の本文や固有名詞を書いてはならない。
+
+残存点検が必要なら、運用者が忘却前に取得する `forget --dry-run --audit-terms` の結果を、対象の Paimon プロファイルでの点検に使える。関連語は非公開で扱う。部分転記・言い換えや既存バックアップ・原本は個別に確認する。

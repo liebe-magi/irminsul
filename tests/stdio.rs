@@ -110,6 +110,31 @@ fn two_stdio_processes_require_config_and_share_committed_records() {
         assert_eq!(ann["idempotentHint"], true, "{name}: {ann}");
         assert_eq!(ann["openWorldHint"], false, "{name}: {ann}");
     }
+    let schema = &tools
+        .iter()
+        .find(|tool| tool["name"] == "memory_get")
+        .unwrap()["inputSchema"]["properties"]["depth"];
+    let numeric = if schema.get("minimum").is_some() {
+        schema
+    } else {
+        &schema["anyOf"][0]
+    };
+    assert_eq!(numeric["minimum"].as_f64(), Some(1.0));
+    assert_eq!(numeric["maximum"].as_f64(), Some(3.0));
+    let entity = uuid::Uuid::new_v4();
+    let rejected = a.request(
+        20,
+        "tools/call",
+        json!({"name":"memory_record","arguments":{
+            "request_id":uuid::Uuid::new_v4(),"entity_ids":[entity],
+            "fact":{"text":"架空の端末","source":{"kind":"statement","reference":"試験"}}
+        }}),
+    );
+    assert_eq!(rejected["isError"], true);
+    assert_eq!(
+        rejected["structuredContent"],
+        json!({"error":"unknown_entity_id","entity_id":entity})
+    );
     let created = a.request(
         3,
         "tools/call",
@@ -408,10 +433,16 @@ fn mcp_combines_wiki_questions_and_new_records_until_a_citation_is_retracted() {
     assert_eq!(matched["wiki"][0]["sources"].as_array().unwrap().len(), 2);
     let added = call("memory_record", record("鍵は返却済み", "台帳"));
     // 変更を確認しても、ページに反映するまでは検索時の補足が必要。
+    let changes = cli()
+        .current_dir(&dir)
+        .args(["changes", "--since-last-dream"])
+        .output()
+        .unwrap();
+    let changes: Value = serde_json::from_slice(&changes.stdout).unwrap();
     assert!(
         cli()
             .current_dir(&dir)
-            .args(["finish-dream", "0", "3"])
+            .args(["finish-dream", "0", "3", changes["token"].as_str().unwrap()])
             .output()
             .unwrap()
             .status

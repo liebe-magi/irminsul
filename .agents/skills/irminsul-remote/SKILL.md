@@ -26,11 +26,12 @@ irminsul remote inspect camera-a --history
 
 ### 保存した参照先を開く
 
-- 質問に必要な既知のキーが複数あれば、例えば `irminsul remote inspect-many camera-a trip-kit` を使う。1〜16件の通常取得に限り、索引全体は送らない。未対応なら単件取得する。
-- 一括取得では `results` の `key` と `reference` を確認し、`next_key` は同じ結果一覧で引く。`record_ids`（直接一致）と `evidence_ids`（根拠）は `records`、`wiki_ids` は `wiki` を ID で引く。ページの `unreflected_ids` も `records` で確認する。取得済みの後続は取り直さず、分割先や同名候補、`follow_limit` で未取得の先だけ必要に応じて追加照会する。
+- 質問に必要な既知のキーが複数あれば、例えば `irminsul remote inspect-many camera-a trip-kit` を使う。1〜16件の通常取得に限り、索引全体は送らない。配備先が一括取得に未対応なら `remote inspect` で単件取得する。
+- 一括取得は一意の後続記録・移転先を自動で取得する。`results` の `key` と `reference` を確認し、`next_key` は同じ結果一覧で引く。`record_ids`（直接一致）と `evidence_ids`（根拠）は `records`、`wiki_ids` は `wiki` を ID で引く。ページの `unreflected_ids` も `records` で確認する。取得済みの後続は取り直さず、分割先や同名候補、`follow_limit` で未取得の先だけ必要に応じて追加照会する。
 - 参照条件と一緒に、現在の状態には対象 UUID、比較や手順にはページ UUID、特定の説明には節 UUID、当時の根拠には記録 UUID を残す。Paimon は任意。従来のトピックも使える。既知の ID は `irminsul remote inspect` で通常取得する。
 - `reference.kind` と `state` を確認する。`resolved` は参照成功であり、根拠の有効性は別に確認する。`ambiguous` は `entities` と `reference.topics` の候補を混ぜない。統合された対象は元の UUID を残す。`inactive` の記録は未取得の `reference.current_ids` を取得して出典と時点を確かめる。元の ID を現行記録と読み替えない。
 - ページ・節は `reference.page_id` が現在の所属先。`redirect` は移動先を選ぶ。`stale` は古い説明を採用しない。`evidence` にある原記録を ID と版で照合し、同じ根拠を重複して数えない。未反映記録と問いも確認する。ページ・節に時点や履歴を指定せず、対象や原記録で調べる。探索段数は一意な対象だけに指定する。
+- `wiki_requires_current_lookup` ならページ・節 UUID は通常取得し、時点や履歴は対象・原記録に切り分ける。トピックなどで時点・履歴を照会した場合は記録だけを読み、Wiki は通常取得する。`depth_requires_unique_entity` なら候補を照合して対象 UUID を指定する。
 - `not_found` だけで削除と断定しない。接続失敗なら未確認と伝える。旧サーバーで `reference` がなければ、既知の対象・トピックや引用 ID を個別に照合し、解決できない参照は保留する。
 
 ### Wiki を辿る（スキーマ 8 以降）
@@ -41,6 +42,8 @@ irminsul remote inspect camera-a --history
 ## 記録・訂正する
 
 スキーマ 6 以降は `topic` は任意で、`aliases` は分類がある場合だけ使う。未確定の呼称は `mentions`（文字列の配列）、確認済み対象は `entity_ids`（対象 UUID の配列）に指定する。両方省略可。`correct`・`change` の後続記録にも必要な場合はトップレベルに再指定する。
+
+`unknown_entity_id` なら返された UUID を照会し直し、対象を特定できなければ未確定の呼称を `mentions` に残す。`duplicate_entity_id` なら該当 UUID の重複を取り除く。エラー時は書き込み全体が取り消される。入力を修正して送る場合は新しい `request_id` を使う。
 
 保存を許された事実に限る。認証情報、保存を断られた内容、この世界樹の全接続元と共有できない情報は送らない。本人の申告、資料、観測、推論を区別し、根拠を添える。
 
