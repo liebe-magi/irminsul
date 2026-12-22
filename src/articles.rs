@@ -919,6 +919,7 @@ pub(crate) fn forget(
     db: &Connection,
     ids: &[String],
     relations: &[String],
+    texts: &BTreeSet<String>,
     apply: Option<(&[u8], &str, &str)>,
 ) -> Result<Value> {
     let books = load(db)?;
@@ -926,28 +927,71 @@ pub(crate) fn forget(
     let mut removed = BTreeSet::new();
     let mut stmt = db.prepare("SELECT body FROM article_editions ORDER BY id,version")?;
     let mut editions = vec![];
+    let mut sections = BTreeSet::new();
+    let mut dependents = BTreeMap::<Citation, Vec<Citation>>::new();
+    let matches = |text: &str| texts.contains(&normalize(text));
+    for raw in stmt.query_map([], |r| r.get::<_, String>(0))? {
+        let edition: Stored = serde_json::from_str(&raw?)?;
+        for section in edition.page.sections {
+            let key = Citation {
+                id: section.id,
+                version: section.version,
+            };
+            let pins = edition.pins.get(&section.id).ok_or(Error::Schema)?;
+            if pins
+                .memories
+                .iter()
+                .any(|c| ids.contains(&c.id.to_string()))
+                || pins
+                    .relations
+                    .iter()
+                    .any(|c| relations.contains(&c.id.to_string()))
+                || crate::store::matches_wiki_text(texts, &section.markdown)
+                || section.questions.iter().any(|q| matches(q))
+            {
+                sections.insert(key);
+            }
+            for pre in section.requires {
+                dependents.entry(pre).or_default().push(key);
+            }
+        }
+    }
+    // 本文の一致で見つかった節にも、公開時の節 ID と版を使って依存を辿る。
+    let mut pending: Vec<_> = sections.iter().copied().collect();
+    while let Some(key) = pending.pop() {
+        for child in dependents.remove(&key).into_iter().flatten() {
+            if sections.insert(child) {
+                pending.push(child);
+            }
+        }
+    }
     for raw in stmt.query_map([], |r| r.get::<_, String>(0))? {
         let mut edition: Stored = serde_json::from_str(&raw?)?;
-        let bad: BTreeSet<_> = edition
-            .pins
+        let page = &mut edition.page;
+        let bad: BTreeSet<_> = page
+            .sections
             .iter()
-            .filter(|(_, p)| {
-                p.memories.iter().any(|c| ids.contains(&c.id.to_string()))
-                    || p.relations
-                        .iter()
-                        .any(|c| relations.contains(&c.id.to_string()))
+            .filter(|s| {
+                sections.contains(&Citation {
+                    id: s.id,
+                    version: s.version,
+                })
             })
-            .map(|(id, _)| *id)
+            .map(|s| s.id)
             .collect();
-        if bad.is_empty() {
+        let title_matches = matches(&page.title);
+        if bad.is_empty() && !title_matches {
             continue;
         }
-        let page = &mut edition.page;
-        affected.push(json!({"id":page.id,"version":page.version,"sections":bad}));
+        let mut entry = json!({"id":page.id,"version":page.version,"sections":bad});
+        if title_matches {
+            entry["title_matches"] = json!(true);
+        }
+        affected.push(entry);
         let current = books
             .get(&page.id)
             .is_some_and(|h| h.stored.page.version == page.version);
-        if current && page.sections.iter().all(|s| bad.contains(&s.id)) {
+        if current && !bad.is_empty() && page.sections.iter().all(|s| bad.contains(&s.id)) {
             removed.insert(page.id);
         }
         if let Some((salt, now, _)) = apply {

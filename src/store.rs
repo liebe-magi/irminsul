@@ -292,13 +292,18 @@ fn load_claim_salt(tx: &Connection) -> Result<Option<Vec<u8>>> {
     if !exists {
         return Ok(None);
     }
-    Ok(tx
+    let salt = tx
         .query_row(
-            "SELECT value FROM forget_meta WHERE key='claim_salt'",
+            "SELECT CASE WHEN typeof(value)='blob' AND length(value)=32 THEN value END
+             FROM forget_meta WHERE key='claim_salt'",
             [],
-            |r| r.get::<_, Vec<u8>>(0),
+            |r| r.get::<_, Option<Vec<u8>>>(0),
         )
-        .optional()?)
+        .optional()?;
+    match salt {
+        Some(None) => Err(Error::MissingSalt),
+        row => Ok(row.flatten()),
+    }
 }
 
 fn ensure_claim_salt(tx: &Connection) -> Result<Vec<u8>> {
@@ -337,7 +342,7 @@ pub(crate) fn wiki_markdown_hash(salt: &[u8], topic: &str, normalized_markdown: 
 }
 
 /// forgotten_claims に既存行があるのにソルトが無い場合は fail-closed で拒否する。
-fn require_salt_if_forgotten(tx: &Connection) -> Result<Option<Vec<u8>>> {
+pub fn require_salt_if_forgotten(tx: &Connection) -> Result<Option<Vec<u8>>> {
     if let Some(salt) = load_claim_salt(tx)? {
         return Ok(Some(salt));
     }
@@ -684,9 +689,21 @@ const FORGET_NOT_DELETED: &[&str] = &[
     "共有資料の登録メタデータ（DB 内の documents / document_versions と sha256）",
     "作成済みのバックアップファイル（backups/ および外部保存先）",
     "wiki/・dreaming/ 配下のローカル作業ファイル",
-    "wiki_sources に紐づかない自由文の Wiki 言及（必要なら search で確認し wiki-unpublish で取り下げ）",
+    "引用や本文の完全一致で追跡できない Wiki の部分転記・言い換え",
     "P.A.I.M.O.N プロファイル内の索引・作業メモ・生成物、クライアントの標準メモリ・会話履歴",
 ];
+
+pub(crate) fn matches_wiki_text(
+    texts: &std::collections::BTreeSet<String>,
+    markdown: &str,
+) -> bool {
+    texts.contains(&normalize(markdown))
+        || markdown
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("# "))
+            .is_some_and(|heading| texts.contains(&normalize(heading)))
+}
 
 pub fn forget(
     db: &mut Connection,
@@ -760,6 +777,9 @@ pub fn forget(
         )?]
     };
 
+    // プレビューも実行時と同じ忘却の前提条件を検査する。
+    let prior_salt = require_salt_if_forgotten(&tx)?;
+    let texts: std::collections::BTreeSet<String> = targets.iter().map(|t| t.2.clone()).collect();
     let target_ids: Vec<String> = targets.iter().map(|t| t.0.clone()).collect();
     let target_ids_json = serde_json::to_string(&target_ids)?;
     let removed_relations = crate::relations::forget_targets(&tx, &target_ids_json)?;
@@ -785,7 +805,24 @@ pub fn forget(
         }
     }
 
-    let affected = crate::articles::forget(&tx, &target_ids, &removed_relations, None)?;
+    // 旧形式の Wiki も本文または確認事項の完全一致を拾う。
+    {
+        let mut stmt =
+            tx.prepare("SELECT topic,markdown,questions FROM wiki_pages ORDER BY topic")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let topic: String = row.get(0)?;
+            let markdown: String = row.get(1)?;
+            let questions: Vec<String> = serde_json::from_str(&row.get::<_, String>(2)?)?;
+            if matches_wiki_text(&texts, &markdown)
+                || questions.iter().any(|q| texts.contains(&normalize(q)))
+            {
+                unpublished_wiki.push(topic);
+            }
+        }
+        unpublished_wiki.sort_unstable();
+        unpublished_wiki.dedup();
+    }
     // 影響を受ける dream_runs を列挙する。
     let affected_runs: Vec<(i64, String, String)> = {
         let mut stmt = tx.prepare(
@@ -802,6 +839,7 @@ pub fn forget(
     };
 
     if dry_run {
+        let affected = crate::articles::forget(&tx, &target_ids, &removed_relations, &texts, None)?;
         let affected_seqs: Vec<i64> = affected_runs.iter().map(|(seq, _, _)| *seq).collect();
         return Ok(json!({
             "dry_run": true,
@@ -820,14 +858,15 @@ pub fn forget(
 
     let reason = reason.expect("validated non-empty reason");
     // 既存の忘却ハッシュがあるのにソルトが欠損している場合は、新規ソルトを無言発行せず fail-closed で停止する。
-    let salt = match require_salt_if_forgotten(&tx)? {
+    let salt = match prior_salt {
         Some(existing) => existing,
         None => ensure_claim_salt(&tx)?,
     };
-    crate::articles::forget(
+    let affected = crate::articles::forget(
         &tx,
         &target_ids,
         &removed_relations,
+        &texts,
         Some((&salt, &now, actor)),
     )?;
     // 生存レコードの引用が混ざる Wiki も本文混入防止のためページごと取り下げ、

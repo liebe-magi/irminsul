@@ -2,6 +2,7 @@ use crate::SetupError;
 use irminsul::store;
 use rusqlite::{Connection, MAIN_DB, OpenFlags};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -301,7 +302,6 @@ pub fn open(path: &Path, writable: bool) -> Result<Connection, SetupError> {
 struct VerifyInfo {
     schema: i64,
     forget_meta_missing: bool,
-    claim_salt_missing: bool,
 }
 
 fn verify(db: &Connection) -> Result<VerifyInfo, SetupError> {
@@ -361,7 +361,6 @@ fn verify(db: &Connection) -> Result<VerifyInfo, SetupError> {
         }
     }
     let mut forget_meta_missing = false;
-    let mut claim_salt_missing = false;
     if version >= 5 {
         db.prepare(
             "SELECT memory_id, chain_id, forgotten_at, forgotten_by, reason FROM forgotten_records LIMIT 0",
@@ -370,26 +369,13 @@ fn verify(db: &Connection) -> Result<VerifyInfo, SetupError> {
         let has_meta = db
             .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='forget_meta'")?
             .exists([])?;
-        let has_claims = db
-            .prepare("SELECT 1 FROM forgotten_claims LIMIT 1")?
-            .exists([])?;
         if has_meta {
             db.prepare("SELECT key, value FROM forget_meta LIMIT 0")?;
-            if has_claims {
-                let has_salt = db
-                    .prepare("SELECT 1 FROM forget_meta WHERE key='claim_salt'")?
-                    .exists([])?;
-                if !has_salt {
-                    claim_salt_missing = true;
-                }
-            }
         } else {
-            // 中間開発版の v5 DB でも check / backup / restore が止まらないよう欠損を記録して通す。
+            // 忘却履歴がない中間開発版の v5 DB は、復元時に欠損表を作り直せる。
             forget_meta_missing = true;
-            if has_claims {
-                claim_salt_missing = true;
-            }
         }
+        store::require_salt_if_forgotten(db)?;
     }
     if version >= 6 {
         db.prepare("SELECT id,name,normalized,version,merged_into FROM entities LIMIT 0")?;
@@ -439,7 +425,6 @@ fn verify(db: &Connection) -> Result<VerifyInfo, SetupError> {
     Ok(VerifyInfo {
         schema: version,
         forget_meta_missing,
-        claim_salt_missing,
     })
 }
 
@@ -497,9 +482,6 @@ pub fn check(db: &Connection, full: bool) -> Result<Value, SetupError> {
     if info.forget_meta_missing {
         out["forget_meta_missing"] = json!(true);
     }
-    if info.claim_salt_missing {
-        out["claim_salt_missing"] = json!(true);
-    }
     Ok(out)
 }
 
@@ -535,8 +517,12 @@ fn verify_fts(copy: &Connection, version: i64) -> Result<(), SetupError> {
 }
 
 // SQLite のスナップショットを検証し終わるまで、最終ファイル名では公開しない。
-fn snapshot(db: &Connection, target: &Path, upgrade: bool) -> Result<(), SetupError> {
-    let temp = NamedTempFile::new_in(target.parent().unwrap())?;
+fn snapshot(
+    db: &Connection,
+    directory: &Path,
+    upgrade: bool,
+) -> Result<(NamedTempFile, i64), SetupError> {
+    let temp = NamedTempFile::new_in(directory)?;
     db.backup(MAIN_DB, temp.path(), rusqlite::backup::NO_PROGRESS)?;
     let mut copy = open(temp.path(), true)?;
     if upgrade {
@@ -558,8 +544,7 @@ fn snapshot(db: &Connection, target: &Path, upgrade: bool) -> Result<(), SetupEr
     }
     drop(copy);
     temp.as_file().sync_all()?;
-    temp.persist_noclobber(target)?;
-    Ok(())
+    Ok((temp, info.schema))
 }
 
 fn backup_filename() -> String {
@@ -602,8 +587,15 @@ pub fn backup(dir: &Path, db: &Connection, output: Option<&Path>) -> Result<Valu
             }
         }
     };
-    snapshot(db, &target, false)?;
-    Ok(json!({"backup":target}))
+    let (temp, schema) = snapshot(db, target.parent().unwrap(), false)?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut temp.reopen()?, &mut hash)?;
+    let sha256 = format!("{:x}", hash.finalize());
+    temp.persist_noclobber(&target)?;
+    Ok(json!({
+        "backup":target,"schema":schema,"sha256":sha256,
+        "notes":["SQLite DB のみ。原本・作業ファイル・認証設定は別途保全してください。"]
+    }))
 }
 
 pub fn initialize(path: &Path, name: &str, source: Option<&Path>) -> Result<Value, SetupError> {
@@ -626,7 +618,7 @@ pub fn initialize(path: &Path, name: &str, source: Option<&Path>) -> Result<Valu
     private_dir(&dir)?;
     let database = dir.join(DB);
     if let Some(db) = source {
-        snapshot(&db, &database, true)?;
+        snapshot(&db, &dir, true)?.0.persist_noclobber(&database)?;
     } else {
         store::migrate(&mut Connection::open(&database)?)?;
     }

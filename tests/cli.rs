@@ -1552,6 +1552,12 @@ fn missing_forget_meta_can_be_checked_backed_up_and_repaired_via_restore() {
     assert_eq!(checked["integrity"], "ok");
     assert_eq!(checked["forget_meta_missing"], true);
     let snap = cli(&dir, &["backup"], None).unwrap();
+    assert_eq!(snap["schema"], store::SCHEMA);
+    assert_eq!(snap["sha256"], {
+        use sha2::{Digest, Sha256};
+        let bytes = std::fs::read(snap["backup"].as_str().unwrap()).unwrap();
+        format!("{:x}", Sha256::digest(bytes))
+    });
 
     // restore 先では forget_meta が自動修復され、check --full・通常書き込み・forget・Wiki 再公開阻止が通る。
     cli(
@@ -1595,31 +1601,122 @@ fn missing_forget_meta_can_be_checked_backed_up_and_repaired_via_restore() {
         "forgotten_claim"
     );
 
-    // 忘却履歴がある状態で claim_salt 行だけ欠損した場合、check は claim_salt_missing: true を返し、
-    // forget を含む全書き込みが missing_claim_salt で停止する。
-    {
-        let db = Connection::open(repaired.join("irminsul.sqlite3")).unwrap();
-        db.execute_batch("DELETE FROM forget_meta;").unwrap();
+    let db_path = repaired.join("irminsul.sqlite3").canonicalize().unwrap();
+    for damage in [
+        "DELETE FROM forget_meta WHERE key='claim_salt';",
+        "INSERT INTO forget_meta VALUES('claim_salt', x'01');",
+    ] {
+        Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(damage)
+            .unwrap();
+        let failed_backup = root.path().join("unrestorable.sqlite3");
+        let mut preview = vec!["forget", extra_saved["id"].as_str().unwrap(), "--dry-run"];
+        for args in [
+            vec!["check"],
+            vec!["check", "--full"],
+            vec!["backup", "--output", failed_backup.to_str().unwrap()],
+            preview.clone(),
+        ] {
+            assert_eq!(
+                cli(&repaired, &args, None).unwrap_err(),
+                "missing_claim_salt"
+            );
+        }
+        preview.pop();
+        preview.extend(["--reason", "試験", "--yes"]);
+        assert_eq!(
+            cli(&repaired, &preview, None).unwrap_err(),
+            "missing_claim_salt"
+        );
+        let rejected = root.path().join("rejected");
+        assert_eq!(
+            cli(
+                root.path(),
+                &["restore", db_path.to_str().unwrap(), "rejected", "local"],
+                None
+            )
+            .unwrap_err(),
+            "missing_claim_salt"
+        );
+        assert!(!failed_backup.exists());
+        assert!(!rejected.exists());
     }
-    let broken_check = cli(&repaired, &["check"], None).unwrap();
-    assert_eq!(broken_check["integrity"], "ok");
-    assert!(broken_check.get("forget_meta_missing").is_none());
-    assert_eq!(broken_check["claim_salt_missing"], true);
-    assert_eq!(
-        cli(
-            &repaired,
-            &[
-                "forget",
-                extra_saved["id"].as_str().unwrap(),
-                "--reason",
-                "ソルト欠損時忘却試行",
-                "--yes",
-            ],
-            None,
-        )
-        .unwrap_err(),
-        "missing_claim_salt"
+}
+
+#[test]
+fn forget_finds_verbatim_wiki_copies_across_editions_and_removes_dependents() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "local"], None).unwrap();
+    let dir = root.path().join("tree");
+    let run = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let save = |text: &str| {
+        let mut request = record();
+        request["fact"]["text"] = json!(text);
+        cli(&dir, &["record"], Some(&request)).unwrap()["id"].clone()
+    };
+    let forgotten = save("架空の識別子 ABC");
+    let kept = save("機体は稼働中");
+    let page = Uuid::new_v4().to_string();
+    let section = Uuid::new_v4();
+    let derived = Uuid::new_v4();
+    let copied = Uuid::new_v4();
+    let title_only = Uuid::new_v4().to_string();
+    let edit = |pages: Value| cli(&dir, &["wiki-edit"], Some(&json!({"pages":pages}))).unwrap();
+    edit(
+        json!([{"id":page,"title":"資料","version":0,"sections":[{"id":section,"version":0,
+        "markdown":"無関係な旧版","sources":[{"id":kept,"version":1}]}]}]),
     );
+    edit(
+        json!([{"id":page,"title":"資料","version":1,"sections":[{"id":section,"version":1,
+        "markdown":"架空の識別子 ＡＢＣ","sources":[{"id":kept,"version":1}]}]}]),
+    );
+    edit(json!([
+        {"id":page,"title":"資料","version":2,"sections":[{"id":section,"version":2,
+         "markdown":"出典を訂正した説明","sources":[{"id":forgotten,"version":1}]}]},
+        {"id":title_only,"title":"架空の識別子 ABC","version":0,"sections":[
+                  {"version":0,"markdown":"独立した説明","sources":[{"id":kept,"version":1}]},
+         {"id":copied,"version":0,"markdown":"別の説明","questions":["架空の識別子 ABC"],"sources":[{"id":kept,"version":1}]},
+         {"id":derived,"version":0,"markdown":"派生した説明","requires":[{"id":copied,"version":1}]}]}
+    ]));
+    cli(
+        &dir,
+        &["wiki-publish"],
+        Some(&json!({"topic":"camera-a",
+        "markdown":"別の説明","questions":["架空の識別子 ABC"],
+        "sources":[{"id":kept,"version":1}]})),
+    )
+    .unwrap();
+
+    let id = forgotten.as_str().unwrap();
+    let preview = run(&["forget", id, "--dry-run"]);
+    assert!(!preview.to_string().contains("架空の識別子"));
+    assert_eq!(preview["unpublished_wiki_topics"], json!(["camera-a"]));
+    let edits = preview["affected_wiki"].as_array().unwrap();
+    assert!(edits.iter().any(|e| e["id"] == page && e["version"] == 2));
+    assert!(
+        edits
+            .iter()
+            .any(|e| e["id"] == title_only && e["title_matches"] == true)
+    );
+    let erased = run(&["forget", id, "--reason", "試験", "--yes"]);
+    assert_eq!(preview["affected_wiki"], erased["affected_wiki"]);
+    let history = run(&["wiki-history", &page]);
+    assert_eq!(history["editions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        history["editions"][0]["page"]["sections"][0]["markdown"],
+        "無関係な旧版"
+    );
+    let surviving = run(&["wiki-history", &title_only]);
+    assert_eq!(surviving["editions"].as_array().unwrap().len(), 1);
+    assert_eq!(surviving["editions"][0]["page"]["title"], "");
+    assert_eq!(
+        surviving["editions"][0]["page"]["sections"][0]["markdown"],
+        "独立した説明"
+    );
+    assert!(!surviving.to_string().contains("派生した説明"));
+    assert_eq!(run(&["search", "架空の識別子"])["wiki"], json!([]));
+    assert_eq!(run(&["check", "--full"])["integrity"], "ok");
 }
 
 #[test]
