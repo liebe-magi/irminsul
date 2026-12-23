@@ -74,6 +74,33 @@ fn write_private(path: &Path, content: &str) {
     file.write_all(content.as_bytes()).unwrap();
 }
 
+// tools/list の実際の出力を辿り、共通の定義や操作ごとの入力も検査する。
+fn check_descriptions(schema: &Value, path: &str) {
+    match schema {
+        Value::Object(fields) => {
+            if let Some(properties) = schema["properties"].as_object() {
+                for (key, field) in properties {
+                    assert!(
+                        field["description"]
+                            .as_str()
+                            .is_some_and(|s| !s.trim().is_empty()),
+                        "missing description: {path}/properties/{key}"
+                    );
+                }
+            }
+            for (key, child) in fields {
+                check_descriptions(child, &format!("{path}/{key}"));
+            }
+        }
+        Value::Array(items) => {
+            for (index, child) in items.iter().enumerate() {
+                check_descriptions(child, &format!("{path}/{index}"));
+            }
+        }
+        _ => {}
+    }
+}
+
 #[test]
 fn two_stdio_processes_require_config_and_share_committed_records() {
     let dir = tempfile::tempdir().unwrap();
@@ -100,6 +127,7 @@ fn two_stdio_processes_require_config_and_share_committed_records() {
     );
     for tool in &tools {
         let name = tool["name"].as_str().unwrap();
+        check_descriptions(&tool["inputSchema"], name);
         let ann = &tool["annotations"];
         let expected_read_only = matches!(name, "memory_get" | "memory_get_many" | "memory_search");
         assert_eq!(
@@ -133,6 +161,10 @@ fn two_stdio_processes_require_config_and_share_committed_records() {
         .iter()
         .find(|tool| tool["name"] == "memory_record")
         .unwrap()["inputSchema"];
+    let aliases = record_schema["properties"]["aliases"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(aliases.contains("トピックの別名") && aliases.contains("entity-edit"));
     assert_eq!(
         record_schema["$defs"]["Fact"]["properties"]["text"]["minLength"].as_u64(),
         Some(1)

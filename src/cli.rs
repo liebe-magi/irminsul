@@ -2,8 +2,9 @@ use crate::{SetupError, local_actor, remote, skill, sources, workspace};
 use irminsul::{
     dreaming, entities,
     model::{Get, GetMany, Search},
+    relations,
     store::{self, Lookup},
-    wiki,
+    vocabulary, wiki,
 };
 use serde_json::Value;
 use std::{io, path::Path};
@@ -39,14 +40,17 @@ irminsul [--dir <data-directory>] <command>    Default: working directory
                                                 Serve the read-only Wiki behind Tailscale Serve
   wiki-publish                                  Read one Wiki page as JSON from stdin
   wiki-unpublish <topic>                        Remove only the published page
-  relation-index [--history]                   List relations, including invalidated evidence
+  relation-index [--history] [--id <id>] [--entity <id> [--other <id>]] [--state <state>]
+                 [--kind <name> [--impact [--target <name>]]] [--limit <n>] [--offset <n>]
+  relation-kinds [--query <text> | --kind <name> [--history]] [--limit <n>] [--offset <n>]
+  relation-kind-edit                           Update a local vocabulary entry from stdin
   relation-edit                                Read a local relation edit as JSON from stdin
   entity-index                                 List entities and memories needing identification
   entity-edit                                  Read a local entity edit as JSON from stdin
   topic-rename <old> <new>                      Rename topic and keep old slug as alias
   alias-remove <alias> <topic>                  Remove an alias from a topic
-  dream-review <structure|reflection>           Inspect the next review batch without advancing
-  finish-review <structure|reflection> <token>  Acknowledge an unchanged review batch
+  dream-review <structure|reflection|vocabulary> Inspect the next review batch without advancing
+  finish-review <structure|reflection|vocabulary> <token>  Acknowledge a review batch
   changes --since-last-dream                    Up to 100 changes, no acknowledgement
   finish-dream <after> <through> <token>        Mark the reviewed range complete
   dream-lock [--ttl <seconds>]                  Acquire a cooperative Dreaming lock (1..604800s, default 1800s)
@@ -85,6 +89,8 @@ pub fn is_command(arg: &str) -> bool {
             | "wiki-publish"
             | "wiki-unpublish"
             | "relation-index"
+            | "relation-kinds"
+            | "relation-kind-edit"
             | "relation-edit"
             | "entity-index"
             | "entity-edit"
@@ -103,6 +109,60 @@ pub fn is_command(arg: &str) -> bool {
             | "correct"
             | "forget"
     )
+}
+
+fn relation_list(
+    db: &rusqlite::Connection,
+    kinds: bool,
+    mut args: &[&str],
+) -> Result<Value, SetupError> {
+    let mut opts = relations::IndexOptions::default();
+    let mut query = None;
+    let mut seen = std::collections::HashSet::new();
+    while let Some((&flag, rest)) = args.split_first() {
+        if !seen.insert(flag) {
+            return Err(store::Error::Invalid.into());
+        }
+        args = rest;
+        match flag {
+            "--history" => opts.history = true,
+            "--impact" if !kinds => opts.impact = true,
+            _ => {
+                let (&value, rest) = args.split_first().ok_or(store::Error::Invalid)?;
+                args = rest;
+                match flag {
+                    "--kind" => opts.kind = Some(value),
+                    "--limit" => opts.limit = Some(value.parse()?),
+                    "--offset" => opts.offset = value.parse()?,
+                    "--query" if kinds => query = Some(value),
+                    "--id" if !kinds => opts.id = Some(value.parse()?),
+                    "--entity" if !kinds => opts.entity = Some(value.parse()?),
+                    "--other" if !kinds => opts.other = Some(value.parse()?),
+                    "--state" if !kinds => opts.state = Some(value),
+                    "--target" if !kinds => opts.target = Some(value),
+                    _ => return Err(store::Error::Invalid.into()),
+                }
+            }
+        }
+    }
+    if kinds {
+        if opts.kind.is_some() && !opts.history && (opts.limit.is_some() || opts.offset != 0) {
+            return Err(store::Error::Invalid.into());
+        }
+        Ok(vocabulary::list(
+            db,
+            query,
+            opts.kind,
+            opts.history,
+            opts.limit.unwrap_or(if query.is_some() { 5 } else { 25 }),
+            opts.offset,
+        )?)
+    } else {
+        if seen.contains("--offset") {
+            opts.limit.get_or_insert(25);
+        }
+        Ok(relations::filtered_index(db, opts)?)
+    }
 }
 
 const FORGET_FLAGS: &[&str] = &["--chain", "--dry-run", "--reason", "--yes", "--audit-terms"];
@@ -253,7 +313,13 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
     };
     let writable = matches!(
         args,
-        ["record" | "correct" | "wiki-publish" | "wiki-edit" | "entity-edit" | "relation-edit"]
+        ["record"
+            | "correct"
+            | "wiki-publish"
+            | "wiki-edit"
+            | "entity-edit"
+            | "relation-edit"
+            | "relation-kind-edit"]
             | ["wiki-unpublish" | "source-register", _]
             | ["finish-dream", _, _, _]
             | [
@@ -310,9 +376,14 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
         store::enable_wal(&db)?;
     }
     let value = match args {
-        ["relation-index"] | ["relation-index", "--history"] => {
-            irminsul::relations::index(&db, args.len() == 2)?
+        [cmd @ ("relation-index" | "relation-kinds"), rest @ ..] => {
+            relation_list(&db, *cmd == "relation-kinds", rest)?
         }
+        ["relation-kind-edit"] => vocabulary::edit(
+            &mut db,
+            &local_actor(&dir)?,
+            serde_json::from_reader(io::stdin().lock())?,
+        )?,
         ["relation-edit"] => irminsul::relations::edit(
             &mut db,
             &local_actor(&dir)?,

@@ -28,6 +28,341 @@ fn cli(dir: &Path, args: &[&str], input: Option<&Value>) -> Result<Value, String
     Ok(serde_json::from_slice(&output.stdout).unwrap())
 }
 
+const DROP_VOCABULARY: &str = "DROP TABLE vocabulary_progress; DROP TABLE kind_names;
+    DROP VIEW latest_kinds; DROP TABLE kind_versions;
+    DROP INDEX relations_by_kind; DROP INDEX relations_by_pair; PRAGMA user_version=10;";
+
+fn definition() -> Value {
+    json!({"meaning":"A と B の関係を示す","from_role":"利用側","to_role":"対象","distinction":"試験用の定義"})
+}
+
+fn vocabulary_case(dir: &Path) -> Value {
+    let send = |cmd: &str, v: Value| cli(dir, &[cmd], Some(&v)).unwrap();
+    let [a, b] = ["service", "server"]
+        .map(|name| send("entity-edit", json!({"op":"create","name":name}))["id"].clone());
+    let record = send(
+        "record",
+        json!({"request_id":Uuid::new_v4(),"entity_ids":[a,b],
+        "valid_from":"2025-01-01T00:00:00Z","fact":{"text":"架空のサービス構成","source":{"kind":"statement","reference":"試験"}}}),
+    );
+    json!({"op":"create","define_kind":definition(),"relation":{"from":a,"to":b,"kind":"runs_on",
+        "basis":"stated","sources":[{"id":record["id"],"version":1}]}})
+}
+
+#[test]
+fn vocabulary_atomic_creation_search_and_alias_rules() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let mut req = vocabulary_case(&dir);
+    let read = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let write = |q: &Value| cli(&dir, &["relation-edit"], Some(q));
+    let edit = |q: Value| cli(&dir, &["relation-kind-edit"], Some(&q));
+    let before = changes(&dir);
+    req["relation"]["sources"][0]["version"] = json!(2);
+    assert_eq!(write(&req).unwrap_err(), "version_conflict");
+    assert_eq!(read(&["relation-kinds"])["items"], json!([]));
+    req["relation"]["sources"][0]["version"] = json!(1);
+    for name in ["runs-on", "runs__on", "_runs", "runs_", "run 1"] {
+        req["relation"]["kind"] = json!(name);
+        assert_eq!(write(&req).unwrap_err(), "invalid_input");
+    }
+    req["relation"]["kind"] = json!(" ＲＵＮＳ_ON ");
+    std::thread::scope(|s| {
+        let first = s.spawn(|| write(&req));
+        let second = write(&req);
+        let results = [first.join().unwrap(), second];
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert!(
+            results
+                .iter()
+                .any(|r| matches!(r,Err(err) if err.starts_with("kind_name_conflict")))
+        );
+    });
+    for kind in ["use", "use_a", "use_b", "use_c", "use_d", "use_e"] {
+        req["relation"]["kind"] = json!(kind);
+        write(&req).unwrap();
+    }
+    let update = json!({"kind":"runs_on","version":1,"aliases":[" ＵＳＥ_host ","稼働"],"reason":"同じ向き"});
+    assert_eq!(edit(update.clone()).unwrap()["version"], 2);
+    assert_eq!(edit(update).unwrap_err(), "version_conflict");
+    assert_eq!(
+        edit(json!({"kind":"runs_on","version":2,"aliases":["稼働","use_host"],"reason":"再送"}))
+            .unwrap_err(),
+        "duplicate_claim"
+    );
+    for aliases in [json!(["use_host"]), json!(["RUNS_ON"]), json!(["x", "Ｘ"])] {
+        assert!(
+            edit(json!({"kind":"use","version":1,"aliases":aliases,"reason":"衝突"}))
+                .unwrap_err()
+                .starts_with("kind_name_conflict")
+        );
+    }
+    let hits = read(&["relation-kinds", "--query", "use"]);
+    assert_eq!(hits["items"].as_array().unwrap().len(), 5);
+    assert_eq!(hits["items"][0]["kind"], "use");
+    assert_eq!(hits["more"], true);
+    assert_eq!(
+        read(&["relation-kinds", "--query", "use", "--offset", "5"])["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        read(&["relation-kinds", "--query", "ＵＳＥ_HOST"])["items"][0]["kind"],
+        "runs_on"
+    );
+    assert_eq!(read(&["relation-kinds", "--query", "利用側"])["more"], true);
+    assert_eq!(
+        read(&["relation-kinds", "--kind", "稼働", "--history"])["items"][1]["version"],
+        1
+    );
+    req.as_object_mut().unwrap().remove("define_kind");
+    req["relation"]["kind"] = json!("run");
+    assert!(write(&req).unwrap_err().contains("runs_on"));
+    req["relation"]["kind"] = json!("稼働");
+    assert_eq!(write(&req).unwrap_err(), "duplicate_claim");
+    req["relation"]["basis"] = json!("planned");
+    write(&req).unwrap();
+    let list = read(&["relation-kinds", "--limit", "1"]);
+    assert_eq!(
+        list["items"][0]["by_basis"],
+        json!({"stated":1,"planned":1})
+    );
+    assert_eq!(list["items"][0]["by_state"]["verified"], 2);
+    let first = read(&["relation-index", "--kind", "稼働", "--limit", "1"]);
+    assert_eq!(first["more"], true);
+    assert_eq!(first["relations"][0]["kind"], "runs_on");
+    assert_ne!(
+        first["relations"][0]["id"],
+        read(&[
+            "relation-index",
+            "--kind",
+            "runs_on",
+            "--limit",
+            "1",
+            "--offset",
+            "1"
+        ])["relations"][0]["id"]
+    );
+    assert_eq!(before, changes(&dir));
+    let initial = read(&["relation-kinds", "--kind", "稼働"])["examples"][0]["id"].clone();
+    for name in ["use_a", "use_b", "use_c"] {
+        let id = read(&["relation-kinds", "--kind", name])["examples"][0]["id"].clone();
+        let mut rel = req["relation"].clone();
+        rel["basis"] = json!("inference");
+        rel["reason"] = json!("試験");
+        // 用例には別の根拠を使う。
+        let memory=cli(&dir,&["record"],Some(&json!({"request_id":Uuid::new_v4(),
+            "entity_ids":[rel["from"],rel["to"]],"fact":{"text":name,"source":{"kind":"statement","reference":"試験"}}}))).unwrap();
+        rel["sources"] = json!([{"id":memory["id"],"version":1}]);
+        write(&json!({"op":"replace","id":id,"version":1,"relation":rel})).unwrap();
+    }
+    let examples = read(&["relation-kinds", "--kind", "runs_on"])["examples"].clone();
+    assert_eq!(examples.as_array().unwrap().len(), 3);
+    assert_eq!(examples[0]["id"], initial);
+    assert_eq!(
+        read(&["relation-index", "--id", initial.as_str().unwrap()])["relations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(read(&["check", "--full"])["integrity"], "ok");
+}
+
+#[test]
+fn vocabulary_migration_preserves_lookup_and_pinned_sections() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "old", "editor"], None).unwrap();
+    let dir = root.path().join("old");
+    let mut req = vocabulary_case(&dir);
+    let send = |cmd: &str, q: &Value| cli(&dir, &[cmd], Some(q)).unwrap();
+    let original = send("relation-edit", &req);
+    let doc = send(
+        "wiki-edit",
+        &json!({"pages":[{"version":0,"title":"実行環境","sections":[
+        {"version":0,"markdown":"説明","relations":[original]}]}]}),
+    );
+    let page = doc["pages"][0]["id"].as_str().unwrap();
+    req["relation"]["kind"] = json!("uses");
+    let target = send("relation-edit", &req);
+    req["relation"]["basis"] = json!("planned");
+    req["relation"]["kind"] = json!("connects_to");
+    send("relation-edit", &req);
+    finish_changes(&dir, &changes(&dir)).unwrap();
+    let lookup = |d: &Path| {
+        let at = cli(
+            d,
+            &["inspect", "service", "--at", "2026-01-01T00:00:00Z"],
+            None,
+        )
+        .unwrap();
+        json!([
+            at["relations"],
+            at["plans"],
+            cli(d, &["relation-index", "--history"], None).unwrap(),
+            cli(d, &["inspect", page], None).unwrap()["wiki"],
+            changes(d)
+        ])
+    };
+    let before = lookup(&dir);
+    Connection::open(dir.join("irminsul.sqlite3"))
+        .unwrap()
+        .execute_batch(DROP_VOCABULARY)
+        .unwrap();
+    let backup = cli(&dir, &["backup"], None).unwrap();
+    cli(
+        root.path(),
+        &[
+            "restore",
+            backup["backup"].as_str().unwrap(),
+            "copy",
+            "editor",
+        ],
+        None,
+    )
+    .unwrap();
+    let copy = root.path().join("copy");
+    let read = |args: &[&str]| cli(&copy, args, None).unwrap();
+    assert_eq!(read(&["check", "--full"])["schema"], 11);
+    assert_eq!(lookup(&copy), before);
+    let inventory = read(&["relation-kinds"]);
+    assert_eq!(inventory["items"].as_array().unwrap().len(), 3);
+    assert!(
+        inventory["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["status"] == "unreviewed")
+    );
+    req.as_object_mut().unwrap().remove("define_kind");
+    assert!(
+        cli(&copy, &["relation-edit"], Some(&req))
+            .unwrap_err()
+            .contains("unreviewed")
+    );
+    let edit = |q: Value| cli(&copy, &["relation-kind-edit"], Some(&q)).unwrap();
+    for name in ["runs_on", "uses"] {
+        edit(
+            json!({"kind":name,"version":1,"status":"active","definition":definition(),"reason":"原文照合"}),
+        );
+    }
+    edit(json!({"kind":"runs_on","version":2,"aliases":["稼働"],"reason":"表記"}));
+    let impact = read(&[
+        "relation-index",
+        "--kind",
+        "稼働",
+        "--impact",
+        "--target",
+        "uses",
+    ]);
+    assert_eq!(impact["relations"][0]["duplicates"][0], target);
+    assert_eq!(impact["relations"][0]["wiki_sections"][0]["page_id"], page);
+    edit(
+        json!({"kind":"runs_on","version":3,"status":"retired","successor":"uses","reason":"統合試験"}),
+    );
+    assert_eq!(lookup(&copy), before);
+    req["relation"]["kind"] = json!("稼働");
+    assert!(
+        cli(&copy, &["relation-edit"], Some(&req))
+            .unwrap_err()
+            .contains("retired")
+    );
+    let mut replacement = json!({"op":"replace","id":original["id"],"version":1,"relation":req["relation"],"define_kind":definition()});
+    replacement["relation"]["kind"] = json!("backs_up_to");
+    replacement["relation"]["basis"] = json!("stated");
+    cli(&copy, &["relation-edit"], Some(&replacement)).unwrap();
+    assert_ne!(lookup(&copy)[3], before[3]);
+    let source = req["relation"]["sources"][0]["id"].as_str().unwrap();
+    read(&["forget", source, "--reason", "試験", "--yes"]);
+    assert_eq!(
+        read(&["relation-kinds", "--kind", "backs_up_to"])["examples"],
+        json!([])
+    );
+    assert_eq!(read(&["dream-review", "vocabulary"])["samples"], json!([]));
+    assert_eq!(read(&["check", "--full"])["integrity"], "ok");
+}
+
+#[test]
+fn vocabulary_review_is_bounded_resumable_and_independent() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let mut req = vocabulary_case(&dir);
+    finish_changes(&dir, &changes(&dir)).unwrap();
+    let read = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let review = || read(&["dream-review", "vocabulary"]);
+    let finish = |batch: &Value| {
+        cli(
+            &dir,
+            &[
+                "finish-review",
+                "vocabulary",
+                batch["token"].as_str().unwrap(),
+            ],
+            None,
+        )
+    };
+    assert!(review()["token"].is_null());
+    let daily = changes(&dir);
+    for name in ["one", "two", "three", "four"] {
+        req["relation"]["kind"] = json!(name);
+        cli(&dir, &["relation-edit"], Some(&req)).unwrap();
+    }
+    let first = review();
+    let structure = read(&["dream-review", "structure"]);
+    assert_eq!(first, review());
+    assert_eq!(first["samples"].as_array().unwrap().len(), 3);
+    for version in 1..=26 {
+        cli(&dir,&["relation-kind-edit"],Some(&json!({"kind":"one","version":version,"aliases":[format!("名称{version}")],"reason":"表記更新"}))).unwrap();
+    }
+    assert_eq!(finish(&first).unwrap()["complete"], false);
+    assert_eq!(finish(&first).unwrap_err(), "version_conflict");
+    let second = review();
+    assert_eq!(second["after"], first["through"]);
+    assert_eq!(second["items"].as_array().unwrap().len(), 25);
+    assert_eq!(second["remaining"], 1);
+    assert_ne!(first["samples"][0]["kind"], second["samples"][0]["kind"]);
+    let backup = read(&["backup"]);
+    cli(
+        root.path(),
+        &[
+            "restore",
+            backup["backup"].as_str().unwrap(),
+            "copy",
+            "editor",
+        ],
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        cli(
+            &root.path().join("copy"),
+            &["dream-review", "vocabulary"],
+            None
+        )
+        .unwrap(),
+        second
+    );
+    finish(&second).unwrap();
+    let last = review();
+    assert_eq!(last["items"][0]["version"], 27);
+    assert_eq!(finish(&last).unwrap()["complete"], true);
+    let sample = review();
+    assert_eq!(sample["items"], json!([]));
+    assert_eq!(daily, changes(&dir));
+    assert_eq!(structure, read(&["dream-review", "structure"]));
+    cli(
+        &dir,
+        &["relation-edit"],
+        Some(&json!({"op":"retract","id":sample["samples"][0]["id"],"version":1,"reason":"誤り"})),
+    )
+    .unwrap();
+    assert_eq!(finish(&sample).unwrap_err(), "version_conflict");
+}
+
 fn changes(dir: &Path) -> Value {
     cli(dir, &["changes", "--since-last-dream"], None).unwrap()
 }
@@ -2314,7 +2649,11 @@ fn relation_move_retime_and_withdrawal_respect_boundaries_and_versions() {
             json!({"op":"replace","id":id,"version":version,"relation":r}),
         )
     };
-    let original = create(relation(&a, &old, 1, "stated"));
+    let original = send(
+        "relation-edit",
+        json!({"op":"create","relation":relation(&a,&old,1,"stated"),"define_kind":definition()}),
+    )["id"]
+        .clone();
     create(relation(&b, &plan, 1, "planned"));
     let at = |name: &str, time: &str| cli(&dir, &["inspect", name, "--at", time], None).unwrap();
     let before = "2025-06-01T11:59:59.999999999Z";
@@ -2431,7 +2770,8 @@ fn relation_traversal_uses_one_instant_and_pins_assignments() {
         json!({"op":"create","relation":{"from":from,"to":to,"basis":"stated",
         "kind":"depends_on","sources":ids.iter().map(|id|json!({"id":id,"version":1})).collect::<Vec<_>>()}})
     };
-    let reject = |req: Value| {
+    let reject = |mut req: Value| {
+        req["define_kind"] = definition();
         assert_eq!(
             cli(&dir, &["relation-edit"], Some(&req)).unwrap_err(),
             "invalid_input"
@@ -2445,7 +2785,9 @@ fn relation_traversal_uses_one_instant_and_pins_assignments() {
     inferred["relation"]["basis"] = json!("inference");
     reject(inferred.clone());
     inferred["relation"]["reason"] = json!("架空の接続試験による推論");
-    let edge = send("relation-edit", create(&a, &b, &[&ab]));
+    let mut first = create(&a, &b, &[&ab]);
+    first["define_kind"] = definition();
+    let edge = send("relation-edit", first);
     assert_eq!(
         cli(&dir, &["relation-edit"], Some(&create(&a, &b, &[&ab]))).unwrap_err(),
         "duplicate_claim"
@@ -2501,6 +2843,15 @@ fn relation_traversal_uses_one_instant_and_pins_assignments() {
     );
     assert_eq!(query(instant), json!([]));
     assert_eq!(index()["state"], "assignment_changed");
+    assert_eq!(
+        cli(
+            &dir,
+            &["relation-index", "--state", "assignment_changed"],
+            None
+        )
+        .unwrap()["relations"][0]["id"],
+        edge["id"]
+    );
     send(
         "entity-edit",
         json!({"op":"assign","mention_id":mention["id"],"version":2,"entity_id":a}),
@@ -2604,7 +2955,7 @@ fn every_cited_endpoint_is_checked_and_forgetting_an_old_citation_removes_the_wh
     };
     let edge = send(
         "relation-edit",
-        json!({"op":"create","relation":relation(&b,&[&x,&y])}),
+        json!({"op":"create","relation":relation(&b,&[&x,&y]),"define_kind":definition()}),
     );
     send(
         "relation-edit",
@@ -2623,6 +2974,15 @@ fn every_cited_endpoint_is_checked_and_forgetting_an_old_citation_removes_the_wh
         json!({"op":"merge","id":b,"version":1,"into":a,"reason":"統合試験"}),
     );
     assert_eq!(live().len(), 1);
+    let merged = cmd(&[
+        "relation-index",
+        "--entity",
+        c.as_str().unwrap(),
+        "--other",
+        b.as_str().unwrap(),
+    ]);
+    assert_eq!(merged["relations"].as_array().unwrap().len(), 1);
+    assert_eq!(merged["relations"][0]["from_id"], a);
     send(
         "entity-edit",
         json!({"op":"unmerge","id":b,"version":2,"reason":"解除試験"}),
@@ -2828,7 +3188,7 @@ fn wiki_relation_and_mention_versions_guard_independent_sections() {
     let x = write("接続確認");
     let rel = send(
         "relation-edit",
-        json!({"op":"create","relation":{"from":a,"to":b,"kind":"depends_on","basis":"stated","sources":[{"id":x,"version":1}]}}),
+        json!({"op":"create","define_kind":definition(),"relation":{"from":a,"to":b,"kind":"depends_on","basis":"stated","sources":[{"id":x,"version":1}]}}),
     );
     let doc = send(
         "wiki-edit",
@@ -3200,9 +3560,10 @@ fn restoring_schema_eight_adds_empty_reviews_and_preserves_daily_progress() {
     finish_changes(&old, &changes(&old)).unwrap();
     rusqlite::Connection::open(old.join("irminsul.sqlite3"))
         .unwrap()
-        .execute_batch(
-            "DROP TABLE review_progress; DROP INDEX memory_duplicates; PRAGMA user_version=8;",
-        )
+        .execute_batch(&format!(
+            "{} DROP TABLE review_progress; DROP INDEX memory_duplicates; PRAGMA user_version=8;",
+            DROP_VOCABULARY
+        ))
         .unwrap();
     assert!(
         cli(&old, &["dream-review", "structure"], None)

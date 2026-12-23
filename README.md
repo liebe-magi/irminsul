@@ -8,7 +8,7 @@
 
 Irminsul is a persistent source of truth shared across multiple AI agents and clients (Codex, Claude Code, Antigravity, T3 Code, etc.) for a single user. Implemented in Rust and SQLite, it runs locally as an **MCP server** and **CLI**.
 
-> **Status**: v0.4.0 (schema v10). Ready for local personal use (remote exposure and automatic conversation ingestion are not yet in scope). Dual-licensed under `MIT OR Apache-2.0`.
+> **Status**: v0.4.0 (schema v11). Ready for local personal use (remote exposure and automatic conversation ingestion are not yet in scope). Dual-licensed under `MIT OR Apache-2.0`.
 >
 > **Language note**: Design documents (`docs/`), bundled Skills, and generated workspace templates are currently written in Japanese. Modern LLMs handle them directly; English localization is left for future work.
 
@@ -58,6 +58,20 @@ See [Design Overview — P.A.I.M.O.N](docs/DESIGN.md#paimon) (Japanese) for the 
 - **Dreaming workflow for curation & Markdown migration**: Tracks source Markdown files by SHA-256 edition and review status so an agent can reconcile changes, extract facts with citations, and publish updated Wiki pages.
 - **MCP (stdio & Streamable HTTP) + Skills over MCP**: Supports concurrent local clients against SQLite WAL mode and serves the official `irminsul` Skill over MCP or as a local file.
 - **CLI-only irreversible forgetting**: Physical deletion (`forget`) is intentionally unavailable over MCP. It runs only from the local CLI with mandatory backup awareness, `--dry-run`, `--yes`, and tombstones that prevent accidental re-import.
+
+---
+
+## Explore the Wiki and Stellar Atlas
+
+Open Irminsul to a constellation of your Wiki pages and entities. Select a star to explore its connections, or switch to the Wiki to search and read what Dreaming has published.
+
+![Irminsul Stellar Atlas showing gold Wiki pages and blue entities connected across a star field](docs/assets/wiki-viewer-atlas.png)
+
+From a Wiki page, open its graph to follow the links between sections, entities, and the original records. You can also expand the evidence directly beneath a section as you read.
+
+![Irminsul Wiki showing an observatory guide, its table of contents, and a section's evidence toggle](docs/assets/wiki-viewer-page.png)
+
+The screenshots show a fictional observatory in the Japanese-language viewer. The viewer is read-only and can be reached from a laptop or phone through Tailscale Serve. [Viewer setup](docs/wiki-viewer.md#1-接続と起動) (Japanese).
 
 ---
 
@@ -193,6 +207,7 @@ Omit `--dir <data-directory>` to operate on the current working directory.
 | `irminsul wiki-edit` / `wiki-history <page-id>` | Publish [linked pages and versioned sections](docs/runtime.md#wiki-と未反映の記憶) in one batch or review local edits. Use `inspect` with a page or section UUID to follow links and backlinks. |
 | `irminsul wiki-index` / `wiki-publish` / `wiki-unpublish` | List, publish (JSON via stdin), or unpublish grounded Wiki pages |
 | `irminsul wiki-serve --login <tailscale-login>` | Browse the read-only [graph and Wiki](docs/wiki-viewer.md) through Tailscale Serve. Set the Wiki home page with `--home <page-uuid>`. |
+| `irminsul relation-kinds` / `relation-kind-edit` | Search and maintain the [relation vocabulary](docs/relation-vocabulary.md). Use `dream-review vocabulary` to review changes and examples. |
 | `irminsul relation-index` / `relation-edit` | Review or edit [evidence-backed relations](docs/runtime.md#対象間の関係) locally. Use `inspect <entity-id> --depth 2` or MCP `memory_get` with `depth` to follow them in either direction. |
 | `irminsul entity-index` / `entity-edit` | List entities and unresolved records, or [identify, rename, merge and unmerge entities](docs/runtime.md#対象の同定) locally via JSON on stdin |
 | `irminsul topic-rename <old> <new>` / `alias-remove <alias> <topic>` | Rename a topic (preserving the old slug as an alias) or remove an alias |

@@ -77,7 +77,7 @@ description: Irminsul（世界樹）で利用者の過去の出来事、所有�
 
 ### 対象の指定（スキーマ 6 以降）
 
-`topic` は任意の従来分類。`aliases` は分類がある場合のみ使う。分類やページを作らずに記録できる。未確定の呼称は `mentions`、確認した対象 UUID は `entity_ids` へ別々に指定する。どちらも省略可。
+`topic` は任意の従来分類。`aliases` は `topic` の別名専用で、指定時は `topic` が必須。`entity_ids` と併用しても対象に別名は付かない。対象の別名は MCP から追加できない。追加にはローカル CLI の `irminsul entity-edit`（`op: alias_add`）、誤ったトピック別名の解除には `irminsul alias-remove <別名> <topic>` を使う。分類やページを作らずに記録できる。未確定の呼称は `mentions`、確認した対象 UUID は `entity_ids` へ別々に指定する。どちらも省略可。
 
 `unknown_entity_id` なら返された UUID を照会し直し、対象を特定できなければ未確定の呼称を `mentions` に残す。`duplicate_entity_id` なら該当 UUID の重複を取り除く。エラー時は書き込み全体が取り消される。入力を修正して送る場合は新しい `request_id` を使う。
 
