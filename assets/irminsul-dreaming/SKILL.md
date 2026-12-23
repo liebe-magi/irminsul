@@ -13,13 +13,20 @@ description: Irminsul のデータディレクトリで Dreaming を実行する
 
 ### 構造点検と長期考察
 
-- **構造点検**　`irminsul dream-review structure`。対象の記録数と同名候補 `same_name`、記録の同文候補 `same_text`、孤立候補 `isolated`、ページの被リンク・未解決の問いを調べる。対象や出典・期間の違いを確認し、同じ文字列だけで同一視しない。辿る意味がある場合だけリンクし、分割時は節 ID と旧参照を保つ。
+- **構造点検**　`irminsul dream-review structure`。対象の記録数と同名候補 `same_name`、記録の同文候補 `same_text`、孤立候補 `isolated`、ページの被リンク・未解決の問いを調べる。対象や出典・期間の違いを確認し、同じ文字列だけで同一視しない。辿る意味がある場合だけリンクし、分割時は節 ID と旧参照を保つ。週次の構造点検では下記の関係語彙の点検も同じロック内で行う。
 - **長期考察**　`irminsul dream-review reflection`。記録順に並ぶ原記録を起点に、異なる時期の選択、反例、条件の違いを調べる。記録時刻を発生時刻と混同しない。ページの `summary` は入口。問いに関わる ID を `inspect` し、根拠と有効時点を再確認する。引用が同じ説明を独立の証拠に数えない。比較・年表・教訓には「推論」と明記し、根拠、反例、未確認事項を残す。`source.kind` や関係の `basis` が `inference` なら本人申告に置き換えない。本人の好みや規則を自動で確定しない。
 
 1. `items` は最大25件。目的、`after`、`through`、読んだ版を控える。初回が空で `token` がなければ完了操作は不要。
-2. 再開時は前回の報告と `relation-index`・`wiki-index` を照合する。初回公開前に新規ページ・節の UUID を下書きに固定し、応答消失後は公開済みの ID を探す。`duplicate_claim` の場合も根拠と版を比較する。表現を変えて再登録しない。既存ページの更新では現在の ID・版を使う。
+2. 再開時は前回の報告と `relation-index --id <関係UUID>`・`wiki-index` を照合する。初回公開前に新規ページ・節の UUID を下書きに固定し、応答消失後は公開済みの ID を探す。`duplicate_claim` の場合も根拠と版を比較する。表現を変えて再登録しない。既存ページの更新では現在の ID・版を使う。
 3. 公開後は同じ点検を再取得し、版・問い・項目の増減を照合する。新しく範囲に入った項目も確認する。変更結果・根拠 ID・保留理由を `dreaming/reports/` に残してから、最終確認した応答の `token` で `irminsul finish-review structure <token>` または `irminsul finish-review reflection <token>` を実行する。ロック用トークンと区別する。競合したら再照合し、未確認なら位置を進めない。
 4. `complete: true` なら一周で終了。続きは同じ目的のコマンドで再開できる。変更照合用の `finish-dream` や資料用の `source-finish` は行わない。取得したロックを解放する。
+
+### 関係語彙の点検（週次）
+
+1. `irminsul dream-review vocabulary` の `items` は前回以降の変更を古い順に最大25件、`samples` は順に選んだ最大3語の直近の用例。定義が変わっていない語も含む。`relation-index --id <関係UUID>` で根拠を辿り、原記録と向きを確認する。未確認の保留と古い保留も少数ずつ取り上げる。
+2. `relation-kinds --query <語句>` と `relation-kinds --kind <名前>` で近い定義や用例を照合する。同義・同方向の未使用表記なら別名にできる。逆向きの語は別名にしない。使い分けを補足しても過去の意味を変えない。意味が混在する語は新規利用を止め、使用頻度だけでは廃止しない。
+3. 統合の前に `relation-index --kind <旧語> --impact --target <移行先>` の `duplicates` と `wiki_sections` を確認する。廃止しても関係を一括置換しない。新規登録時は移行先を再確認する。訂正した関係を引用する節は再編纂する。
+4. 再利用・新設・保留の件数、最古の保留日、確認した範囲、未点検件数（`remaining`）、理由と参照先を `dreaming/reports/` に残す。確認済みなら取得した `token` で `irminsul finish-review vocabulary <token>` を実行する。トークンがない場合は完了操作不要。競合時は再取得する。点検中に追加した版は次回に残る。用例だけの回も一度で終える。
 
 ### 変更照合
 
@@ -157,14 +164,32 @@ description: Irminsul のデータディレクトリで Dreaming を実行する
 
 誤同定は `assign` で付け直すか、`unassign` に言及 ID と版だけを渡す。統合と解除では元の紐付けを保持する。`version_conflict` や応答消失時は再取得して確認する。対象の編集では記録の版・差分位置は動かない。`correct` と `change` の後続にも必要な対象は `entity_ids`、未同定の呼称は `mentions` に再指定する。
 
-## 対象間の関係を照合する（スキーマ 7）
+## 対象間の関係を照合する（スキーマ 11）
 
-1. `irminsul relation-index` で既存の関係と `state` を確認する。差分に出ない紐付け変更もある。`--history` で旧版を含めて確認できる。`verified` は版が一致している意味で、現在有効かは `inspect` で調べる。
+語彙の全件一覧をプロンプトに追加しない。日次の変更照合では原文の表現、言い換え、逆向きの表現を `irminsul relation-kinds --query <語句>` で探し、`irminsul relation-kinds --kind <名前>` で定義と用例を確認する。検索の失敗を未登録とみなさない。一覧は `more` が真なら `--offset` に取得済み件数を渡して続きを読める。編集後は候補を引き直す。
+
+- `active` の語は正規名または同方向の別名で使える。逆向きの記述は起点・終点を合わせる。単なる言い換えで新しい語や逆辺を増やさない。
+- 移行直後の `unreviewed` は根拠と使い方を確認し、日次でも下の例のように `irminsul relation-kind-edit` に JSON を渡して利用可能にできる。正規名と現行版を指定する。`aliases` は全置換で、省略すると保持される。語の廃止は `status` を `retired` とし、移行先が確定していれば `successor` に利用可能な正規名を付ける。
+
+```json
+{"kind":"runs_on","version":1,"status":"active","reason":"用例と向きを照合","definition":{"meaning":"A が B 上で稼働する","from_role":"実行されるもの","to_role":"実行環境","distinction":"接続だけでは稼働先としない"},"aliases":["稼働先"]}
+```
+
+- 既存語で重要な違いを表せず、根拠と向きが明確なら、最初の一件から英小文字の `snake_case` で登録する。新語のときだけ下の例の `define_kind` を付ける。固有名詞や原文を定義に写さない。登録後は同じ実行中でも再利用できる。競合や応答消失時は台帳と関係を再取得する。
+- 曖昧な候補は `dreaming/proposals/` で対象の組と論点を検索し、既存の保留があればそこに根拠 ID・版、候補語、不明点、解決条件を追記する。新しい根拠が届いたら日次に再確認し、解決したら保留に結果を残す。再利用・新設・保留の件数を報告する。
+
+1. `irminsul relation-index --entity <対象UUID> --other <相手UUID>` で両方向を調べる。差分が空でも `relation-index --state assignment_changed`、`--state evidence_changed`、`--state same_entity` をそれぞれ確認する。期間の異なる主張を安易にまとめない。`--history` で旧版を含めて確認できる。`verified` は版が一致している意味で、現在有効かは `inspect` で調べる。
 2. 原記録の本文・出典・期間と両端の言及を照合する。共起だけでは作らない。根拠が足りない候補や矛盾は確認事項に残す。次は「写真サービスが機器 A で稼働」と明記した継続記録から `irminsul relation-edit` で関係を作る例。`from` と `to` は引用記録の `mentions[].entity_id`、`sources` は記録 ID と版に置き換える。
 
 ```json
 {
   "op": "create",
+  "define_kind": {
+    "meaning": "A が B 上で稼働する",
+    "from_role": "実行されるもの",
+    "to_role": "実行環境",
+    "distinction": "接続だけでは稼働先としない"
+  },
   "relation": {
     "from": "0f096fc6-234b-47ae-9e71-6b28468543bc",
     "to": "27ab511e-c645-4453-9dc9-793d0d1fbfde",

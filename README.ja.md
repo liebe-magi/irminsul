@@ -8,7 +8,7 @@
 
 Irminsul（世界樹）は、一人の利用者が複数の AI エージェント（Codex・Claude Code・Antigravity・T3 Code 等）と共有する長期記憶の正本です。Rust と SQLite で動作するローカルの **MCP サーバー** および **CLI** を提供します。
 
-> **現在のステータス**：v0.4.0（スキーマ 10）。ローカル環境での実運用に対応しています（リモート公開や会話ログの自動取り込みは未対応）。ライセンスは `MIT OR Apache-2.0` です。
+> **現在のステータス**：v0.4.0（スキーマ 11）。ローカル環境での実運用に対応しています（リモート公開や会話ログの自動取り込みは未対応）。ライセンスは `MIT OR Apache-2.0` です。
 
 ---
 
@@ -56,6 +56,20 @@ Irminsul は個々の記憶を **出典・時点・改訂連鎖** とともに S
 - **Dreaming による資料移行と知識整理**：許可した Markdown 原資料の版（SHA-256）と確認状況を管理し、エージェントと一緒に事実を抽出・照合して Wiki を育てられます。
 - **MCP（stdio / Streamable HTTP）＋ Skills over MCP**：ローカルの複数クライアントから同一 DB（WAL モード）へ並行アクセスでき、公式 Skill（`irminsul`）も MCP 経由またはローカル配置で利用できます。
 - **ローカル CLI 限定の安全な忘却**：物理削除（`forget`）は MCP からは実行できず、ローカル CLI でバックアップと `--dry-run`・`--yes` を経て実行します。削除済み主張の不用意な再取り込みも抑止します。
+
+---
+
+## 世界樹を星図と Wiki で辿る
+
+ビューアを開くと、Wiki ページと対象が星として並ぶ世界樹の全景が現れます。星を選んでつながりを辿ったり、Wiki に切り替えて Dreaming が編纂したページを検索したりできます。
+
+![金色の Wiki ページと青色の対象をつないだ世界樹の全景](docs/assets/wiki-viewer-atlas.png)
+
+Wiki ページから詳細グラフを開くと、節・対象・根拠の記録のつながりを辿れます。本文を読みながら、節の下にある「根拠を読む」を開いて確認することもできます。
+
+![観測所の案内を表示した Wiki。左に目次、本文の下に根拠を開く操作がある](docs/assets/wiki-viewer-page.png)
+
+画像は架空の観測所のサンプルです。ビューアは読み取り専用で、Tailscale Serve 経由で手元の MacBook やスマートフォンから開けます。[ビューアの起動手順](docs/wiki-viewer.md#1-接続と起動)
 
 ---
 
@@ -198,6 +212,7 @@ irminsul remote search 'カメラ'
 | `irminsul wiki-edit` / `wiki-history <ページID>` | [複数ページと節](docs/runtime.md#wiki-と未反映の記憶)の一括公開・編集履歴の確認。`inspect` でページ・節の UUID からリンクと被リンクを辿れる |
 | `irminsul wiki-index` / `wiki-publish` / `wiki-unpublish` | 根拠付き Wiki ページの一覧表示・登録・取り下げを行う |
 | `irminsul wiki-serve --login <本人のログイン名>` | Tailscale Serve 経由で[世界樹の全景と Wiki](docs/wiki-viewer.md)を読む。任意の `--home <ページUUID>` で Wiki トップを指定する |
+| `irminsul relation-kinds` / `relation-kind-edit` | [関係語彙](docs/relation-vocabulary.md)の検索・定義更新。週次は `dream-review vocabulary` で変更と用例を点検する |
 | `irminsul relation-index` / `relation-edit` | [根拠と期間付きの関係](docs/runtime.md#対象間の関係)をローカルで一覧・編集する。`inspect <対象UUID> --depth 2` や MCP の `memory_get` で両方向に辿れる |
 | `irminsul entity-index` / `entity-edit` | 対象と未同定記録を一覧し、標準入力の JSON で[同定・改名・統合・解除](docs/runtime.md#対象の同定)を行う（ローカル専用） |
 | `irminsul topic-rename <old> <new>` / `alias-remove <alias> <topic>` | トピックの改名（旧スラッグは別名として保持）や別名の削除を行う |

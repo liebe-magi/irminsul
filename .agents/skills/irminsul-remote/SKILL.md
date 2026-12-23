@@ -41,7 +41,7 @@ irminsul remote inspect camera-a --history
 
 ## 記録・訂正する
 
-スキーマ 6 以降は `topic` は任意で、`aliases` は分類がある場合だけ使う。未確定の呼称は `mentions`（文字列の配列）、確認済み対象は `entity_ids`（対象 UUID の配列）に指定する。両方省略可。`correct`・`change` の後続記録にも必要な場合はトップレベルに再指定する。
+スキーマ 6 以降は `topic` は任意で、`aliases` は `topic` の別名専用で、指定時は `topic` が必須。`entity_ids` と併用しても対象に別名は付かない。対象の別名追加はリモート CLI では行えない。ローカル CLI の `irminsul entity-edit`（`op: alias_add`）を使う。未確定の呼称は `mentions`（文字列の配列）、確認済み対象は `entity_ids`（対象 UUID の配列）に指定する。両方省略可。`correct`・`change` の後続記録にも必要な場合はトップレベルに再指定する。
 
 `unknown_entity_id` なら返された UUID を照会し直し、対象を特定できなければ未確定の呼称を `mentions` に残す。`duplicate_entity_id` なら該当 UUID の重複を取り除く。エラー時は書き込み全体が取り消される。入力を修正して送る場合は新しい `request_id` を使う。
 

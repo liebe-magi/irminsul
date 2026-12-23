@@ -230,6 +230,7 @@ fn entity_summary(db: &Connection, id: &str) -> Result<Value, Error> {
 // 前回の完了位置から、その時点で残っている項目を読む。位置は削除でずれる行番号にしない。
 pub fn review(db: &mut Connection, mode: &str, finish: Option<&str>) -> Result<Value, Error> {
     let structure = match mode {
+        "vocabulary" => return crate::vocabulary::review(db, finish),
         "structure" => true,
         "reflection" => false,
         _ => return Err(Error::Invalid),

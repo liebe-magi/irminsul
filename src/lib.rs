@@ -5,4 +5,5 @@ pub mod entities;
 pub mod model;
 pub mod relations;
 pub mod store;
+pub mod vocabulary;
 pub mod wiki;

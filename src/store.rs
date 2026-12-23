@@ -33,6 +33,12 @@ pub enum Error {
     Reused,
     #[error("duplicate_claim")]
     Duplicate,
+    #[error("unknown_relation_kind: {0}")]
+    UnknownKind(Value),
+    #[error("unavailable_relation_kind: {0}")]
+    UnavailableKind(Value),
+    #[error("kind_name_conflict: {0}")]
+    KindNameConflict(String),
     #[error("forgotten_claim")]
     Forgotten,
     #[error("missing_claim_salt")]
@@ -46,7 +52,7 @@ pub enum Error {
 }
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
-pub const SCHEMA: i64 = 10;
+pub const SCHEMA: i64 = 11;
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// DB ヘッダを書き換えずに接続オプション（待機時間と外部キー制約）だけを設定する。
@@ -122,6 +128,9 @@ pub fn migrate(db: &mut Connection) -> Result<()> {
     }
     if version < 10 {
         tx.execute_batch(include_str!("dreaming_sequence.sql"))?;
+    }
+    if version < 11 {
+        tx.execute_batch(include_str!("vocabulary.sql"))?;
     }
     tx.commit()?;
     enable_wal(db)?;

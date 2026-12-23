@@ -1,5 +1,6 @@
 //! 関係の根拠は原記録だけ。関係や Wiki の引用を再び証拠にはできない。
-use crate::store::{Error, Result, check, normalize, pending_sources, timestamp};
+use crate::store::{Error, Result, check, pending_sources, timestamp};
+use crate::vocabulary::{self, Definition};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
@@ -12,11 +13,13 @@ use uuid::Uuid;
 pub enum Edit {
     Create {
         relation: Relation,
+        define_kind: Option<Definition>,
     },
     Replace {
         id: Uuid,
         version: i64,
         relation: Relation,
+        define_kind: Option<Definition>,
     },
     Retract {
         id: Uuid,
@@ -113,6 +116,13 @@ impl Window {
     }
 }
 
+// 移行前の影響調査と登録時の重複検査で、同じ根拠 ID の集合を比較する。
+const DUPLICATES: &str =
+    "SELECT id,version FROM latest_relations r WHERE id<>?1 AND state='verified'
+     AND from_id=?2 AND to_id=?3 AND kind=?4 AND basis=?5 AND
+     (SELECT json_group_array(memory_id ORDER BY memory_id) FROM relation_sources s
+      WHERE s.id=r.id AND s.version=r.version)=?6 ORDER BY id";
+
 fn publish(
     db: &Connection,
     actor: &str,
@@ -120,8 +130,7 @@ fn publish(
     version: i64,
     mut relation: Relation,
 ) -> Result<()> {
-    let kind = normalize(&relation.kind);
-    check(&kind)?;
+    let kind = &relation.kind;
     if let Some(reason) = &relation.reason {
         check(reason)?;
     }
@@ -156,11 +165,10 @@ fn publish(
     if roots != 2 {
         return Err(Error::Invalid);
     }
-    if db.prepare(
-        "SELECT 1 FROM latest_relations r WHERE id<>?1 AND state='verified' AND from_id=?2 AND to_id=?3
-            AND kind=?4 AND basis=?5 AND (SELECT json_group_array(memory_id ORDER BY memory_id)
-               FROM relation_sources s WHERE s.id=r.id AND s.version=r.version)=?6"
-    )?.exists(params![id, from, to, kind, basis, ids])? {
+    if db
+        .prepare_cached(DUPLICATES)?
+        .exists(params![id, from, to, kind, basis, ids])?
+    {
         return Err(Error::Duplicate);
     }
     if window.unknown {
@@ -223,7 +231,16 @@ pub fn edit(db: &mut Connection, actor: &str, edit: Edit) -> Result<Value> {
         }
     };
     match edit {
-        Edit::Create { relation } | Edit::Replace { relation, .. } => {
+        Edit::Create {
+            mut relation,
+            define_kind,
+        }
+        | Edit::Replace {
+            mut relation,
+            define_kind,
+            ..
+        } => {
+            relation.kind = vocabulary::resolve(&tx, actor, &relation.kind, define_kind)?;
             publish(&tx, actor, &id, version, relation)?
         }
         Edit::Retract { reason, .. } => {
@@ -312,15 +329,181 @@ fn read(db: &Connection, mut rows: rusqlite::Rows<'_>, local: bool) -> Result<Ve
 }
 
 pub fn index(db: &Connection, history: bool) -> Result<Value> {
+    filtered_index(
+        db,
+        IndexOptions {
+            history,
+            ..Default::default()
+        },
+    )
+}
+
+#[derive(Default)]
+pub struct IndexOptions<'a> {
+    pub history: bool,
+    pub id: Option<Uuid>,
+    pub kind: Option<&'a str>,
+    pub entity: Option<Uuid>,
+    pub other: Option<Uuid>,
+    pub state: Option<&'a str>,
+    pub limit: Option<i64>,
+    pub offset: i64,
+    pub impact: bool,
+    pub target: Option<&'a str>,
+}
+
+fn root(db: &Connection, id: Uuid) -> Result<String> {
+    db.query_row(
+        "SELECT root FROM entity_roots WHERE id=?1",
+        [id.to_string()],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or(Error::UnknownEntity(id))
+}
+
+pub fn filtered_index(db: &Connection, options: IndexOptions<'_>) -> Result<Value> {
+    let IndexOptions {
+        history,
+        id,
+        kind,
+        entity,
+        other,
+        state,
+        limit,
+        offset,
+        impact,
+        target,
+    } = options;
+    if other.is_some() && entity.is_none()
+        || offset < 0
+        || limit.is_some_and(|n| !(1..=100).contains(&n))
+        || target.is_some() && !impact
+        || impact && kind.is_none()
+        || !matches!(
+            state,
+            None | Some(
+                "verified"
+                    | "same_entity"
+                    | "evidence_changed"
+                    | "assignment_changed"
+                    | "retracted"
+            )
+        )
+    {
+        return Err(Error::Invalid);
+    }
     let tx = db.unchecked_transaction()?;
+    let kind = kind.map(|k| vocabulary::canonical(&tx, k)).transpose()?;
+    let target = target.map(|k| vocabulary::canonical(&tx, k)).transpose()?;
+    let entity = entity.map(|id| root(&tx, id)).transpose()?;
+    let other = other.map(|id| root(&tx, id)).transpose()?;
+    let paged = limit.is_some()
+        || entity.is_some()
+        || kind.is_some()
+        || state.is_some()
+        || offset > 0
+        || id.is_some();
+    let limit = limit.unwrap_or(25);
     let view = if history {
         "resolved_relations"
     } else {
         "latest_relations"
     };
-    let mut stmt = tx.prepare(&format!("SELECT r.*,f.name AS from_name,t.name AS to_name FROM {view} r
-        JOIN entities f ON f.id=r.from_root JOIN entities t ON t.id=r.to_root ORDER BY r.id,r.version"))?;
-    Ok(json!({"relations":read(&tx,stmt.query([])?,true)?}))
+    let filter = if kind.is_some() {
+        "r.kind=?1"
+    } else {
+        "?1 IS NULL"
+    };
+    let by_id = if id.is_some() {
+        "r.id=?7"
+    } else {
+        "?7 IS NULL"
+    };
+    let mut stmt = tx.prepare(&format!(
+        "SELECT r.*,f.name AS from_name,t.name AS to_name FROM {view} r
+        JOIN entities f ON f.id=r.from_root JOIN entities t ON t.id=r.to_root
+        WHERE {filter} AND {by_id} AND (?2 IS NULL OR r.state=?2)
+          AND (?3 IS NULL OR (r.from_root=?3 AND (?4 IS NULL OR r.to_root=?4))
+                          OR (r.to_root=?3 AND (?4 IS NULL OR r.from_root=?4)))
+        ORDER BY r.id,r.version LIMIT ?5 OFFSET ?6"
+    ))?;
+    let mut relations = read(
+        &tx,
+        stmt.query(params![
+            kind,
+            state,
+            entity,
+            other,
+            if paged { limit + 1 } else { -1 },
+            offset,
+            id.map(|id| id.to_string())
+        ])?,
+        true,
+    )?;
+    if !paged {
+        return Ok(json!({"relations":relations}));
+    }
+    let more = relations.len() > limit as usize;
+    relations.truncate(limit as usize);
+    if impact {
+        add_impact(&tx, &mut relations, target.as_deref())?;
+    }
+    Ok(json!({"relations":relations,"offset":offset,"limit":limit,"more":more}))
+}
+
+// 公開中の節が固定している間接引用も対象。本文や過去の全版を読み出さない。
+fn add_impact(db: &Connection, edges: &mut [Value], target: Option<&str>) -> Result<()> {
+    let mut positions = std::collections::HashMap::new();
+    for (pos, edge) in edges.iter_mut().enumerate() {
+        positions.insert(
+            (
+                edge["id"].as_str().ok_or(Error::Schema)?.to_owned(),
+                edge["version"].as_i64().ok_or(Error::Schema)?,
+            ),
+            pos,
+        );
+        edge["wiki_sections"] = json!([]);
+        if let Some(target) = target {
+            let ids = serde_json::to_string(
+                &edge["sources"]
+                    .as_array()
+                    .ok_or(Error::Schema)?
+                    .iter()
+                    .map(|s| &s["id"])
+                    .collect::<Vec<_>>(),
+            )?;
+            let mut stmt = db.prepare_cached(DUPLICATES)?;
+            edge["duplicates"] = Value::Array(
+                stmt.query_map(
+                    params![
+                        edge["id"].as_str(),
+                        edge["from_id"].as_str(),
+                        edge["to_id"].as_str(),
+                        target,
+                        edge["basis"].as_str(),
+                        ids
+                    ],
+                    |r| Ok(json!({"id":r.get::<_,String>(0)?,"version":r.get::<_,i64>(1)?})),
+                )?
+                .collect::<rusqlite::Result<_>>()?,
+            );
+        }
+    }
+    let mut stmt = db.prepare(
+        "SELECT h.id,h.version,p.key,c.value->>'id',c.value->>'version'
+        FROM article_heads h JOIN article_editions e USING(id,version),
+        json_each(e.body,'$.pins') p, json_each(p.value,'$.relations') c ORDER BY h.id,p.key",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        if let Some(&pos) = positions.get(&(r.get(3)?, r.get(4)?)) {
+            edges[pos]["wiki_sections"].as_array_mut().ok_or(Error::Schema)?.push(json!({
+                "page_id":r.get::<_,String>(0)?,"page_version":r.get::<_,i64>(1)?,"section_id":r.get::<_,String>(2)?
+            }));
+        }
+    }
+    Ok(())
 }
 
 // 各段を一つのスナップショット・同じ時点で評価する。計画を経由して先に進まない。
