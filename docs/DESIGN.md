@@ -150,6 +150,8 @@ Rust と SQLite を継続し、対象間の関係は SQLite のテーブルで�
 
 MCP が使えない別端末には、[ローカル Skill とリモート CLI](runtime.md#mcp-を使わない別端末からの接続)を提供する。HTTPS 経由の JSON API は検索・取得・記録・訂正を提供し、MCP と同じ記憶操作、認証、出典・履歴の扱いを共有する。データと管理操作はサーバー側に置く。
 
+本人は Tailscale 経由の読み取り専用 [Wiki Web ビューア](wiki-viewer.md) で世界樹を俯瞰し、登録済みの Wiki とその根拠を辿れる。
+
 ## 設計の参考にした資料
 
 - [Anthropic, The components of agent memory](https://www.anthropic.com/research/components-of-agent-memory) — 記録、記憶の表現、文脈への読み込み、後からの検証を分ける考え方。

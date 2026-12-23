@@ -192,6 +192,7 @@ Omit `--dir <data-directory>` to operate on the current working directory.
 | `irminsul source-register` / `source-index` / `source-read` / `source-finish` | Register, verify, read, and mark reviewed Markdown editions under `sources/` |
 | `irminsul wiki-edit` / `wiki-history <page-id>` | Publish [linked pages and versioned sections](docs/runtime.md#wiki-と未反映の記憶) in one batch or review local edits. Use `inspect` with a page or section UUID to follow links and backlinks. |
 | `irminsul wiki-index` / `wiki-publish` / `wiki-unpublish` | List, publish (JSON via stdin), or unpublish grounded Wiki pages |
+| `irminsul wiki-serve --login <tailscale-login>` | Browse the read-only [graph and Wiki](docs/wiki-viewer.md) through Tailscale Serve. Set the Wiki home page with `--home <page-uuid>`. |
 | `irminsul relation-index` / `relation-edit` | Review or edit [evidence-backed relations](docs/runtime.md#対象間の関係) locally. Use `inspect <entity-id> --depth 2` or MCP `memory_get` with `depth` to follow them in either direction. |
 | `irminsul entity-index` / `entity-edit` | List entities and unresolved records, or [identify, rename, merge and unmerge entities](docs/runtime.md#対象の同定) locally via JSON on stdin |
 | `irminsul topic-rename <old> <new>` / `alias-remove <alias> <topic>` | Rename a topic (preserving the old slug as an alias) or remove an alias |

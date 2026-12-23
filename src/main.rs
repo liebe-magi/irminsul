@@ -5,6 +5,7 @@ mod skill;
 mod sources;
 #[cfg(test)]
 mod tests;
+mod viewer;
 mod workspace;
 
 use std::{

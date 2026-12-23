@@ -3234,3 +3234,136 @@ fn restoring_schema_eight_adds_empty_reviews_and_preserves_daily_progress() {
         assert_eq!(review["items"][0]["id"], record["id"]);
     }
 }
+
+#[tokio::test]
+async fn viewer_checks_identity_and_follows_publication_changes() {
+    use std::io::{BufRead, BufReader};
+    struct Viewer(std::process::Child);
+    impl Drop for Viewer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "local"], None).unwrap();
+    let dir = root.path().join("tree");
+    let entity = cli(
+        &dir,
+        &["entity-edit"],
+        Some(&json!({"op":"create","name":"北館"})),
+    )
+    .unwrap()["id"]
+        .clone();
+    let mut input = record();
+    input["entity_ids"] = json!([entity]);
+    let memory = cli(&dir, &["record"], Some(&input)).unwrap()["id"].clone();
+    let page = Uuid::new_v4();
+    let section = Uuid::new_v4();
+    let edit = json!({"pages":[{"id":page,"version":0,"title":"機材一覧","sections":[
+        {"id":section,"version":0,"markdown":"**展示機材**\n\n<script>alert(1)</script>\n\n![外部](https://example.test/image) [危険](javascript:alert)",
+        "sources":[{"id":memory,"version":1}]}]}]});
+    cli(&dir, &["wiki-edit"], Some(&edit)).unwrap();
+    assert!(cli(&dir, &["wiki-serve"], None).is_err());
+    assert!(
+        cli(
+            &dir,
+            &["wiki-serve", "--login", "test", "--listen", "0.0.0.0:0"],
+            None
+        )
+        .is_err()
+    );
+    let mut server = Viewer(
+        Command::new(env!("CARGO_BIN_EXE_irminsul"))
+            .current_dir(&dir)
+            .args([
+                "wiki-serve",
+                "--listen",
+                "127.0.0.1:0",
+                "--login",
+                "reader",
+                "--home",
+                &page.to_string(),
+            ])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let line = BufReader::new(server.0.stderr.take().unwrap())
+        .lines()
+        .next()
+        .unwrap()
+        .unwrap();
+    let base = line
+        .split_whitespace()
+        .find(|s| s.starts_with("http://"))
+        .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = |path: &str| client.get(format!("{base}{path}"));
+    let header = "Tailscale-User-Login";
+    for path in ["/", "/wiki", "/stars.js", "/wiki/search"] {
+        assert_eq!(get(path).send().await.unwrap().status(), 403);
+        assert_eq!(
+            get(path)
+                .header(header, "other")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            get(path)
+                .header(header, "reader")
+                .header(header, "other")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+    let read = async |path: &str| {
+        let reply = get(path).header(header, "reader").send().await.unwrap();
+        assert_eq!(reply.status(), 200, "{path}");
+        assert_eq!(reply.headers()["cache-control"], "no-store");
+        reply.text().await.unwrap()
+    };
+    let map = read("/").await;
+    assert!(map.contains("北館") && map.contains("機材一覧") && map.contains("根拠で言及"));
+    assert!(!map.contains("白いカメラ") && !map.contains("展示機材"));
+    let article = read("/wiki").await;
+    assert!(article.contains("<strong>展示機材</strong>") && article.contains("白いカメラ"));
+    assert!(
+        !article.contains("<script>alert")
+            && !article.contains("javascript:")
+            && !article.contains("<img")
+    );
+    let detail = format!("/graph/page/{page}");
+    let target = format!("/graph/entity/{}", entity.as_str().unwrap());
+    for path in [
+        &detail,
+        &target,
+        &format!("/graph/section/{section}"),
+        &format!("/sections/{section}"),
+    ] {
+        assert!(read(path).await.contains("白いカメラ"));
+    }
+    let retract = json!({"id":memory,"request_id":Uuid::new_v4(),"version":1,"reason":"取り違え",
+        "revision":{"retract":{"source":{"kind":"statement","reference":"照合"}}}});
+    cli(&dir, &["correct"], Some(&retract)).unwrap();
+    for path in [
+        "/",
+        "/wiki",
+        "/wiki/pages",
+        &detail,
+        &target,
+        &format!("/wiki/{page}"),
+    ] {
+        let body = read(path).await;
+        for old in ["白いカメラ", "展示機材", "機材一覧", "根拠で言及"] {
+            assert!(!body.contains(old), "{path} leaked {old}");
+        }
+    }
+    assert!(read("/wiki").await.contains("<h1>全ページ一覧</h1>"));
+}

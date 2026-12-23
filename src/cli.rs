@@ -35,6 +35,8 @@ irminsul [--dir <data-directory>] <command>    Default: working directory
   wiki-edit                                     Publish a batch of pages and sections from stdin
   wiki-history <page-id>                        Read local editorial history, including old text
   wiki-index                                    List topics and page freshness
+  wiki-serve --login <tailscale-login> [--listen <addr:port>] [--home <page-uuid>]
+                                                Serve the read-only Wiki behind Tailscale Serve
   wiki-publish                                  Read one Wiki page as JSON from stdin
   wiki-unpublish <topic>                        Remove only the published page
   relation-index [--history]                   List relations, including invalidated evidence
@@ -79,6 +81,7 @@ pub fn is_command(arg: &str) -> bool {
             | "wiki-edit"
             | "wiki-history"
             | "wiki-index"
+            | "wiki-serve"
             | "wiki-publish"
             | "wiki-unpublish"
             | "relation-index"
@@ -239,6 +242,10 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
         _ => (".", args),
     };
     let dir = workspace::data_dir(Path::new(dir))?;
+    if let ["wiki-serve", options @ ..] = args {
+        crate::viewer::serve(dir.join(workspace::DB), options)?;
+        return Ok(Value::Null);
+    }
     let forget_args = if matches!(args.first(), Some(&"forget")) {
         Some(parse_forget(&args[1..])?)
     } else {

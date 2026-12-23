@@ -197,6 +197,7 @@ irminsul remote search 'カメラ'
 | `irminsul source-register` / `source-index` / `source-read` / `source-finish` | `sources/` 配下の原資料を版管理し、確認完了を記録する |
 | `irminsul wiki-edit` / `wiki-history <ページID>` | [複数ページと節](docs/runtime.md#wiki-と未反映の記憶)の一括公開・編集履歴の確認。`inspect` でページ・節の UUID からリンクと被リンクを辿れる |
 | `irminsul wiki-index` / `wiki-publish` / `wiki-unpublish` | 根拠付き Wiki ページの一覧表示・登録・取り下げを行う |
+| `irminsul wiki-serve --login <本人のログイン名>` | Tailscale Serve 経由で[世界樹の全景と Wiki](docs/wiki-viewer.md)を読む。任意の `--home <ページUUID>` で Wiki トップを指定する |
 | `irminsul relation-index` / `relation-edit` | [根拠と期間付きの関係](docs/runtime.md#対象間の関係)をローカルで一覧・編集する。`inspect <対象UUID> --depth 2` や MCP の `memory_get` で両方向に辿れる |
 | `irminsul entity-index` / `entity-edit` | 対象と未同定記録を一覧し、標準入力の JSON で[同定・改名・統合・解除](docs/runtime.md#対象の同定)を行う（ローカル専用） |
 | `irminsul topic-rename <old> <new>` / `alias-remove <alias> <topic>` | トピックの改名（旧スラッグは別名として保持）や別名の削除を行う |
