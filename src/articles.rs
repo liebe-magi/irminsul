@@ -736,6 +736,33 @@ pub(crate) fn render(
     now: &str,
     query: Option<(&str, bool, &[Value])>,
 ) -> Result<Vec<Value>> {
+    render_pages(db, now, query, None)
+}
+
+// ビューアも通常照会と同じ失効判定を通す。旧形式のページも UUID で開けるようにする。
+pub enum View<'a> {
+    Map,
+    Index,
+    Search(&'a str),
+    Page(&'a str),
+    Graph,
+}
+
+pub fn view(db: &Connection, now: &str, view: View<'_>) -> Result<Vec<Value>> {
+    if let View::Search(term) = view {
+        let key = normalize(term);
+        check(&key)?;
+        return render_pages(db, now, Some((&key, false, &[])), Some(view));
+    }
+    render_pages(db, now, None, Some(view))
+}
+
+fn render_pages(
+    db: &Connection,
+    now: &str,
+    query: Option<(&str, bool, &[Value])>,
+    view: Option<View<'_>>,
+) -> Result<Vec<Value>> {
     let books = match query {
         Some((key, exact, records)) => candidates(db, key, exact, records)?,
         None => load(db)?,
@@ -757,6 +784,28 @@ pub(crate) fn render(
     let mut pages = vec![];
     for (id, h) in &books {
         let p = &h.stored.page;
+        // 全景とサイドバーでは本文や未反映記録を構築しない。
+        let sidebar = matches!(view, Some(View::Page(key)) if key != id.to_string());
+        if sidebar || matches!(view, Some(View::Map)) {
+            let valid = |s: &Section| reviews[&s.id].invalid.is_empty();
+            let mut summary = json!({
+                "id":id, "title":visible_title(id), "redirects":p.redirects,
+                "topic":h.topic.as_ref().filter(|_| p.sections.iter().all(valid))
+            });
+            if !sidebar {
+                let citations: BTreeSet<_> = p
+                    .sections
+                    .iter()
+                    .filter(|s| valid(s))
+                    .flat_map(|s| &h.stored.pins[&s.id].memories)
+                    .map(|citation| citation.id)
+                    .collect();
+                summary["links"] = json!(p.links);
+                summary["citations"] = json!(citations);
+            }
+            pages.push(summary);
+            continue;
+        }
         let mut bad = vec![];
         let mut pending = vec![];
         let mut sections = vec![];
@@ -778,6 +827,9 @@ pub(crate) fn render(
             text.push(s.markdown.as_str());
             questions.extend(s.questions.iter().cloned());
             let mut visible = serde_json::to_value(s)?;
+            if matches!(view, Some(View::Page(_) | View::Graph)) {
+                visible["evidence"] = json!(h.stored.pins[&s.id].memories);
+            }
             visible["state"] = json!("current");
             if !r.pending.is_empty() {
                 visible["state"] = json!("pending_review");
@@ -822,7 +874,10 @@ pub(crate) fn render(
                 continue;
             }
         }
-        let extra = unreflected(db, h, &entities, &cited, now)?;
+        let extra = match view {
+            Some(View::Graph) => vec![],
+            _ => unreflected(db, h, &entities, &cited, now)?,
+        };
         let state = if !bad.is_empty() && text.is_empty() {
             "stale"
         } else if !bad.is_empty() {
@@ -838,7 +893,7 @@ pub(crate) fn render(
         if !pending.is_empty() {
             out["pending_sources"] = json!(pending);
         }
-        if query.is_some() || !h.legacy {
+        if view.is_some() || query.is_some() || !h.legacy {
             out["id"] = json!(id);
             out["version"] = json!(p.version);
             out["links"] = json!(p.links);
@@ -856,7 +911,7 @@ pub(crate) fn render(
                     .collect::<rusqlite::Result<Vec<_>>>()?
             );
         }
-        if query.is_some() {
+        if query.is_some() || matches!(view, Some(View::Page(_) | View::Graph)) {
             out["sections"] = json!(sections);
             out["unreflected"] = json!(extra);
             if !bad.is_empty() {
@@ -872,7 +927,7 @@ pub(crate) fn render(
         }
         pages.push(out);
     }
-    if query.is_none() {
+    if query.is_none() && view.is_none() {
         let mut stmt = db.prepare(
             "SELECT DISTINCT topic FROM memories WHERE topic<>'' AND NOT withdrawn
             AND (valid_from IS NULL OR valid_from<=?1) AND (valid_until IS NULL OR valid_until>?1)
@@ -1160,19 +1215,28 @@ pub(crate) fn recall(
                 .copied(),
         );
     }
-    let mut stmt=db.prepare_cached("SELECT id,topic,fact,valid_from,valid_until,recorded_at,recorded_by,
-        version,withdrawn,previous_id FROM memories
-        WHERE (id,version) IN (SELECT json_extract(value,'$.id'),json_extract(value,'$.version') FROM json_each(?1))
-        AND NOT withdrawn AND (valid_from IS NULL OR valid_from<=?2) AND (valid_until IS NULL OR ?2<valid_until)
-        ORDER BY recorded_at,rowid")?;
-    let evidence = read_records(
-        db,
-        stmt.query(params![serde_json::to_string(&sources)?, now])?,
-        now,
-        false,
-    )?;
+    let evidence = cited_records(db, now, &json!(sources), false)?;
     Ok(Some((
         json!({"kind":if section{"section"}else{"page"},"state":state,"key":key,"page_id":page_id}),
         evidence,
     )))
+}
+
+pub fn cited_records(
+    db: &Connection,
+    now: &str,
+    sources: &Value,
+    include_ended: bool,
+) -> Result<Vec<Value>> {
+    let mut stmt=db.prepare_cached("SELECT id,topic,fact,valid_from,valid_until,recorded_at,recorded_by,
+        version,withdrawn,previous_id FROM memories
+        WHERE (id,version) IN (SELECT json_extract(value,'$.id'),json_extract(value,'$.version') FROM json_each(?1))
+        AND NOT withdrawn AND (valid_from IS NULL OR valid_from<=?2) AND (?3 OR valid_until IS NULL OR ?2<valid_until)
+        ORDER BY recorded_at,rowid")?;
+    read_records(
+        db,
+        stmt.query(params![sources.to_string(), now, include_ended])?,
+        now,
+        false,
+    )
 }
