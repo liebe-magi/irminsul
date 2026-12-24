@@ -7,7 +7,7 @@ use reqwest::{Client, Url, redirect::Policy};
 use serde_json::Value;
 use std::{env, io, net::IpAddr, path::Path, time::Duration};
 
-fn endpoint(raw: &str) -> Result<Url, SetupError> {
+pub(crate) fn endpoint(raw: &str) -> Result<Url, SetupError> {
     let mut url = Url::parse(raw).map_err(|_| "invalid IRMINSUL_REMOTE_URL")?;
     let loopback = url.host_str().is_some_and(|host| {
         host.trim_matches(['[', ']'])

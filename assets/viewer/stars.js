@@ -2,6 +2,23 @@ const byId = id => document.getElementById(id);
 const tau = Math.PI * 2;
 const atlas = byId('atlas');
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+if (location.pathname.startsWith('/ley/')) {
+    // A restored snapshot must not flash previously authorized shared data.
+    const hide = () => { document.body.hidden = true; };
+    window.addEventListener('pagehide', hide);
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) hide();
+        else if (document.body.hidden) location.reload();
+    });
+}
+fetch('/ley/status', {cache:'no-store'}).then(r => r.json()).then(status => {
+    if (!status.enabled) return;
+    const link = document.createElement('a');
+    link.href = '/ley';
+    link.textContent = status.pending ? '地脈 · ' + status.pending : '地脈';
+    link.title = '地脈と意思決定の見直し';
+    document.querySelector('nav').append(link);
+}).catch(() => {});
 window.addEventListener('pageshow', event => {
     if (event.persisted) location.reload();
 });
@@ -157,8 +174,8 @@ function layout(nodes, edges, focus) {
 function explore(data) {
     const canvas = byId('chart');
     const panel = byId('panel'), info = byId('info');
-    const kinds = {page:'Wiki ページ', entity:'対象', section:'節', record:'記録'};
-    const colors = {page:'#ffdc91', entity:'#82eaff', section:'#8ef8c4', record:'#dbacff'};
+    const kinds = {page:'Wiki ページ', entity:'対象', section:'節', record:'記録', ley:'地脈'};
+    const colors = {page:'#ffdc91', entity:'#82eaff', section:'#8ef8c4', record:'#dbacff', ley:'#ffad98'};
     const nodes = Object.entries(data.nodes).map(([id,n]) => Object.assign(n,{id,links:[]}));
     const edges = [];
     for (const [from,to,label] of data.edges) {
@@ -390,7 +407,10 @@ function explore(data) {
         hover = null;
         open(node.label);
         info.prepend(element('small',kinds[node.kind]));
-        if (node.kind === 'record') {
+        if (node.kind === 'ley') {
+            if (node.markdown) info.append(element('p', node.markdown, 'ley-source'));
+            if (node.id.startsWith('ley/')) link('/' + node.id, '引用元を確認');
+        } else if (node.kind === 'record') {
             info.append(byId('record-' + node.id).content.cloneNode(true));
         } else {
             if (node.kind === 'page') link('/wiki/' + node.id,'本文を読む');

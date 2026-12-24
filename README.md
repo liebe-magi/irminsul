@@ -73,6 +73,10 @@ From a Wiki page, open its graph to follow the links between sections, entities,
 
 The screenshots show a fictional observatory in the Japanese-language viewer. The viewer is read-only and can be reached from a laptop or phone through Tailscale Serve. [Viewer setup](docs/wiki-viewer.md#1-接続と起動) (Japanese).
 
+## Ley Lines
+
+Publish selected Markdown documents to a separate, read-only MCP service. A private comparison session can search personal memories and selected collections together, cite a specific edition and section, and report unavailable collections. Automatic query forwarding is off by default for each collection. [Setup and operation](docs/ley-runtime.md) (Japanese).
+
 ---
 
 ## Quick Start

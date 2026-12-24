@@ -15,6 +15,7 @@ irminsul [--stdio | --http [--api] [--listen <addr:port>] [--allow-host <host[:p
                                                --api also enables the JSON API on the HTTP listener
                                                --allow-host adds a Host forwarded by a reverse proxy
 irminsul init <new-directory> <name>           Create a local stdio workspace
+irminsul ley <command>                         Isolated Ley Lines (ley help)
 irminsul restore <backup> <new-directory> <name>
 irminsul version                               Show server version, schema, and Skill hashes
 irminsul skill show [irminsul | remote | dreaming]
@@ -68,6 +69,7 @@ pub fn is_command(arg: &str) -> bool {
     matches!(
         arg,
         "init"
+            | "ley"
             | "restore"
             | "version"
             | "skill"
@@ -282,12 +284,14 @@ pub fn lookup_args(command: &str, key: &str, flags: &[&str]) -> Result<Lookup, S
             query: key,
             at,
             history,
+            ley_lines: [],
         })
     })
 }
 
 pub fn run(args: &[&str]) -> Result<Value, SetupError> {
     let (dir, args) = match args {
+        ["ley", rest @ ..] => return crate::ley::run(rest),
         ["init", dir, actor] => return workspace::initialize(Path::new(dir), actor, None),
         ["restore", src, dir, actor] => {
             return workspace::initialize(Path::new(dir), actor, Some(Path::new(src)));

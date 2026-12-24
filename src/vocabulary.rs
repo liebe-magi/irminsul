@@ -63,7 +63,7 @@ pub(crate) fn canonical(db: &Connection, name: &str) -> Result<String> {
     ))
 }
 
-pub(crate) fn resolve(
+pub fn resolve(
     db: &Connection,
     actor: &str,
     name: &str,
@@ -232,7 +232,7 @@ fn entry(db: &Connection, kind: &str) -> Result<Value> {
         .ok_or(Error::Missing)
 }
 
-fn matches(db: &Connection, query: &str, limit: i64, offset: i64) -> Result<Vec<Value>> {
+pub fn matches(db: &Connection, query: &str, limit: i64, offset: i64) -> Result<Vec<Value>> {
     // 完全一致、部分一致、説明の順。候補だけを返し、用例や集計は必要なときに取得する。
     let mut stmt = db.prepare(
         "SELECT k.* FROM latest_kinds k JOIN (

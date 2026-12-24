@@ -127,3 +127,6 @@ td,th { padding: .5em; border: 1px solid var(--rule) }
     .intro { animation: appear .6s ease-out }
     @keyframes appear { from { opacity: 0; transform: translateY(8px) } }
 }
+
+.legend .ley { color: #ffad98 }
+.ley-source { white-space: pre-wrap; overflow-wrap: anywhere }

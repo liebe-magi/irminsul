@@ -1,5 +1,6 @@
 mod api;
 mod cli;
+mod ley;
 mod remote;
 mod skill;
 mod sources;
@@ -351,6 +352,12 @@ fn parse_mcp_host(raw: &str) -> Result<String, SetupError> {
 
 fn run() -> Result<(), SetupError> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [group, operation, path] = args.as_slice()
+        && group == "ley"
+        && operation == "compare"
+    {
+        return ley::client::compare(workspace::data_dir(Path::new(path))?);
+    }
     if matches!(args.as_slice(), [flag] if flag == "--help" || flag == "-h") {
         println!("{}", cli::USAGE);
         return Ok(());

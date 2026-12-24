@@ -161,6 +161,9 @@ pub struct Search {
     /// 撤回を含む記録履歴。at とは併用不可。
     #[serde(default)]
     pub history: bool,
+    /// 通常の接続は個人の世界樹専用。省略または空配列だけを受け付ける。
+    #[serde(default, skip_serializing)]
+    pub ley_lines: [(); 0],
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
