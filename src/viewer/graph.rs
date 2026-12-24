@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 struct Node {
     kind: &'static str,
     label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    markdown: Option<String>,
 }
 
 #[derive(Default, Serialize)]
@@ -16,7 +18,14 @@ struct Graph {
 
 impl Graph {
     fn add(&mut self, id: &str, kind: &'static str, label: String) {
-        self.nodes.insert(id.to_owned(), Node { kind, label });
+        self.nodes.insert(
+            id.to_owned(),
+            Node {
+                kind,
+                label,
+                markdown: None,
+            },
+        );
     }
 
     fn connect(&mut self, from: &str, to: &str, label: &str) {
@@ -92,7 +101,7 @@ impl Graph {
                         .eyebrow { (if focus.is_empty(){"STELLAR ATLAS"}else{"CONSTELLATION"}) }
                         h1 {(heading)}
                         .legend {
-                            @for (kind,label) in [("page","Wiki"),("entity","対象"),("section","節"),("record","記録")] {
+                            @for (kind,label) in [("page","Wiki"),("entity","対象"),("section","節"),("record","記録"),("ley","地脈")] {
                                 @let count=self.nodes.values().filter(|n|n.kind==kind).count();
                                 @if count>0 {span class=(kind) {(label)" "(count)}}
                             }
@@ -139,6 +148,14 @@ fn mentions(
 }
 
 pub(super) fn overview(db: &Connection, now: &str) -> Result<Response, SetupError> {
+    overlay(db, now, None)
+}
+
+pub(super) fn overlay(
+    db: &Connection,
+    now: &str,
+    layer: Option<(Uuid, &str, &Value)>,
+) -> Result<Response, SetupError> {
     let mut graph = Graph::default();
     let mut stmt = db.prepare("SELECT id,name FROM entities WHERE merged_into IS NULL")?;
     let mut rows = stmt.query([])?;
@@ -158,6 +175,53 @@ pub(super) fn overview(db: &Connection, now: &str) -> Result<Response, SetupErro
                 for target in targets {
                     graph.connect(id, target, "根拠で言及")
                 }
+            }
+        }
+    }
+    if let Some((line, name, map)) = layer {
+        let key = |s: &Value| {
+            format!(
+                "ley/{line}/{}/{}/{}",
+                text(&s["document"]),
+                s["version"],
+                s["section"]
+            )
+        };
+        for s in items(&map["sections"]) {
+            let document = Uuid::parse_str(text(&s["document"]))?;
+            let version = s["version"].as_i64().ok_or("invalid version")?;
+            let section = s["section"].as_i64().ok_or("invalid section")?;
+            let id = format!("ley/{line}/{document}/{version}/{section}");
+            graph.add(
+                &id,
+                "ley",
+                format!(
+                    "{name} · {} 第{version}版 §{section} {}",
+                    text(&s["title"]),
+                    text(&s["heading"])
+                ),
+            );
+        }
+        for n in items(&map["nodes"]) {
+            let id = format!("node/{line}/{}", Uuid::parse_str(text(&n["id"]))?);
+            graph.add(
+                &id,
+                "ley",
+                format!("{name} · {} · {}", text(&n["kind"]), text(&n["label"])),
+            );
+            if let Some(node) = graph.nodes.get_mut(&id) {
+                node.markdown = n["markdown"].as_str().map(str::to_owned);
+            }
+            for c in items(&n["citations"]) {
+                graph.connect(&id, &key(c), "引用");
+            }
+            for (i, p) in items(&n["requires"]).iter().enumerate() {
+                let label = match (text(&n["kind"]), i) {
+                    ("relation", 0) => "始点",
+                    ("relation", 1) => "終点",
+                    _ => "前提",
+                };
+                graph.connect(&id, &format!("node/{line}/{}", text(p)), label);
             }
         }
     }

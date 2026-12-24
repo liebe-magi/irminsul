@@ -38,6 +38,7 @@ pub fn version_info() -> Value {
         "name": env!("CARGO_PKG_NAME"),
         "version": env!("CARGO_PKG_VERSION"),
         "schema": irminsul::store::SCHEMA,
+        "ley_protocol": crate::ley::protocol::VERSION,
         "skills": {
             "irminsul": sha256_hex(MARKDOWN.as_bytes()),
             "irminsul-remote": sha256_hex(REMOTE_MARKDOWN.as_bytes()),

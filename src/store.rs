@@ -130,6 +130,7 @@ pub fn migrate(db: &mut Connection) -> Result<()> {
         tx.execute_batch(include_str!("dreaming_sequence.sql"))?;
     }
     if version < 11 {
+        tx.execute_batch(include_str!("kind_tables.sql"))?;
         tx.execute_batch(include_str!("vocabulary.sql"))?;
     }
     tx.commit()?;
@@ -155,7 +156,7 @@ pub(crate) fn timestamp(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
 
-pub(crate) fn normalize(s: &str) -> String {
+pub fn normalize(s: &str) -> String {
     s.trim().nfkc().collect::<String>().to_lowercase()
 }
 

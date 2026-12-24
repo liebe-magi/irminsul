@@ -1,5 +1,6 @@
 //! 本人用の読み取り専用リスナー。Tailscale Serve と同じホストで動かす。
 mod graph;
+mod ley;
 mod reader;
 
 use crate::{SetupError, parse_listen, workspace};
@@ -140,6 +141,9 @@ async fn search(State(config): State<Config>, Form(form): Form<Search>) -> Respo
 }
 
 async fn screen(State(config): State<Config>, uri: Uri) -> Response {
+    if uri.path().split('/').nth(1) == Some("ley") {
+        return ley::screen(&config, uri.path()).await;
+    }
     request(config, uri.path().into(), String::new()).await
 }
 
