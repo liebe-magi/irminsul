@@ -172,8 +172,7 @@ fn title(page: &Value) -> String {
         return name.to_owned();
     }
     if let Some(topic) = page["topic"].as_str()
-        && page["state"] != "stale"
-        && page["state"] != "partial"
+        && !matches!(page["content_state"].as_str(), Some("stale" | "partial"))
     {
         return topic.to_owned();
     }
@@ -295,7 +294,7 @@ fn render(
             Redirect::to(&format!("/wiki/{}#section-{key}", text(&page["id"]))).into_response(),
         );
     }
-    if kind == "home" && page["state"] == "stale" {
+    if kind == "home" && page["content_state"] == "stale" {
         return reader::index(db, now, None);
     }
     let redirects = items(&page["redirects"]);
@@ -305,12 +304,15 @@ fn render(
         return Ok(Redirect::to(&format!("{base}{}", text(target))).into_response());
     }
     if !redirects.is_empty() {
+        // 旧形式のトピック名は、失効時の非表示を適用した閲覧用ページから取得する。
         return Ok(document(
             "移動先",
             false,
             html! {main.reader {h1 {"移動先を選択"}
-                @for target in items(&page["redirect_targets"]) {
-                    a.row href={(base)(text(&target["id"]))} {(title(target))}
+                @for id in redirects {
+                    @if let Some(target) = pages.iter().find(|p| &p["id"] == id) {
+                        a.row href={(base)(text(id))} {(title(target))}
+                    }
                 }
             }},
         ));
@@ -319,5 +321,83 @@ fn render(
         graph::detail(db, now, &pages, page, &key)
     } else {
         reader::article(db, now, &pages, page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn redirect_choices_keep_order_and_hide_legacy_topic_only_when_stale() {
+        let mut db = Connection::open_in_memory().unwrap();
+        store::migrate(&mut db).unwrap();
+        let now = "2099-01-01T00:00:00.000000000Z";
+        let source = json!({"kind":"statement","reference":"確認"});
+        let [a, b] = ["カメラ", "レンズ"].map(|text| {
+            let record = json!({"request_id":Uuid::new_v4(),"topic":"camera-a",
+                "fact":{"text":text,"source":source}});
+            store::record(&mut db, "editor", serde_json::from_value(record).unwrap()).unwrap()["id"]
+                .clone()
+        });
+        let article = json!({"topic":"camera-a","markdown":"機材の説明",
+            "sources":[{"id":a,"version":1}]});
+        irminsul::wiki::publish(&mut db, "editor", serde_json::from_value(article).unwrap())
+            .unwrap();
+        let index = articles::view(&db, now, View::Index).unwrap();
+        let legacy = text(&index[0]["id"]);
+        assert_eq!(index[0]["state"], "partial");
+        assert_eq!(index[0]["content_state"], "current");
+        // 公開時の並びを UUID 順と逆にする。
+        let first = Uuid::max();
+        let old = Uuid::new_v4();
+        let batch = json!({"pages":[
+            {"id":first,"version":0,"title":"レンズ","sections":[
+                {"version":0,"markdown":"レンズの説明","sources":[{"id":b,"version":1}]}]},
+            {"id":old,"version":0,"title":"旧機材一覧","redirects":[first,legacy]}
+        ]});
+        articles::edit(&mut db, "editor", serde_json::from_value(batch).unwrap()).unwrap();
+
+        for stale in [false, true] {
+            if stale {
+                let retract = json!({"request_id":Uuid::new_v4(),"id":a,"version":1,
+                    "reason":"訂正","revision":{"retract":{"source":source}}});
+                store::correct(&mut db, "editor", serde_json::from_value(retract).unwrap())
+                    .unwrap();
+            }
+            for base in ["/wiki/", "/graph/page/"] {
+                let response = render(&db, now, &format!("{base}{old}"), None, "").unwrap();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let html = std::str::from_utf8(&bytes).unwrap();
+                let first_link = format!(r#"href="{base}{first}">レンズ</a>"#);
+                let label = if stale {
+                    format!("見出し非表示 · {}", &legacy[..8])
+                } else {
+                    "camera-a".to_owned()
+                };
+                let second_link = format!(r#"href="{base}{legacy}">{label}</a>"#);
+                assert!(html.contains(&second_link), "{base} {label}");
+                assert!(html.find(&first_link).unwrap() < html.find(&second_link).unwrap());
+                assert_eq!(html.contains("camera-a"), !stale);
+            }
+        }
+    }
+
+    #[test]
+    fn editorial_legacy_title_depends_on_content_not_uncited_records() {
+        let mut page = json!({
+            "id":"12345678-1234-1234-1234-123456789abc","title":null,"topic":"camera-a",
+            "state":"partial","content_state":"current",
+            "editorial":{"result":"checked"},"review":{"counts":{"excluded":1}}
+        });
+        assert_eq!(title(&page), "camera-a");
+        for state in ["partial", "stale"] {
+            page["content_state"] = json!(state);
+            page["state"] = json!(state);
+            assert_eq!(title(&page), "見出し非表示 · 12345678");
+        }
     }
 }

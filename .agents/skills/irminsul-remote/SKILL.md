@@ -38,6 +38,7 @@ irminsul remote inspect camera-a --history
 
 - 確認したページ・節の UUID を `irminsul remote inspect` に渡す。移動した節は現在の所属ページで読める。`links`（関連先）、`backlinks`（リンク元）、`redirects`（移動先候補）から必要なページだけを辿る。移動先は `redirect_targets` の `title` を見て `id` を選ぶ。タイトルが `null` なら内容を推測しない。訪問済みの UUID は繰り返さない。リンク自体を事実の根拠にしない。
 - `partial` では有効な節と失効した節が混在し得る。`sections` の `stale` は使わず、`invalidated` と現行記録、`unreflected` を確認する。`historical` は過去の説明。根拠は `sources` の記録、`relations` の関係、`requires` の前提節の版まで照合し、未確認の資料や問いを残す。
+- スキーマ 12 以降は本文の有効性を `content_state` で読む。旧 `state` は未引用だけでも `partial` になる。`editorial` はその版の点検結果。`revise` は要改稿で、`checked` でも後から届いた記録を確認する。`review.items` はページ別の採否。要更新（`needs_update`）・保留（`deferred`）・未確認（`unreviewed`、特に `previous` 付き）は原文に照らし、影響する説明を断定しない。見送り（`excluded`）も別の問いでは使える。項目のない旧応答では採否不明として扱う。
 
 ## 記録・訂正する
 

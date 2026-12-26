@@ -488,25 +488,61 @@ fn mcp_combines_wiki_questions_and_new_records_until_a_citation_is_retracted() {
     assert_eq!(matched["wiki"][0]["questions"], page["questions"]);
     assert_eq!(matched["wiki"][0]["sources"].as_array().unwrap().len(), 2);
     let added = call("memory_record", record("鍵は返却済み", "台帳"));
-    // 変更を確認しても、ページに反映するまでは検索時の補足が必要。
+    // 未確認のまま日次を完了できない。見送りを保存しても検索時の補足は残る。
     let changes = cli()
         .current_dir(&dir)
         .args(["changes", "--since-last-dream"])
         .output()
         .unwrap();
     let changes: Value = serde_json::from_slice(&changes.stdout).unwrap();
-    assert!(
+    let finish = || {
         cli()
             .current_dir(&dir)
             .args(["finish-dream", "0", "3", changes["token"].as_str().unwrap()])
             .output()
             .unwrap()
-            .status
-            .success()
-    );
+    };
+    let blocked = finish();
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).starts_with("wiki_review_required:"));
     let result = call("memory_search", json!({"query":"星空シート"}));
     assert_eq!(result["records"], json!([]));
     assert_eq!(result["wiki"][0]["state"], "partial");
+    let current = &result["wiki"][0];
+    assert_eq!(current["content_state"], "current");
+    assert_eq!(current["review"]["counts"]["unreviewed"], 1);
+    assert!(current["editorial"].is_null());
+    let id = current["id"].as_str().unwrap();
+    let snapshot = cli()
+        .current_dir(&dir)
+        .args(["wiki-review", id])
+        .output()
+        .unwrap();
+    let review: Value = serde_json::from_slice(&snapshot.stdout).unwrap();
+    let mut item = review["review"]["items"][0].clone();
+    item["decision"] = json!("excluded");
+    item["reason"] = json!("other_question");
+    let input = json!({"id":id,"version":review["version"],"items":[item],
+        "editorial":{"result":"checked","token":review["token"]}});
+    let mut edit = cli()
+        .current_dir(&dir)
+        .arg("wiki-review")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    write!(edit.stdin.take().unwrap(), "{input}").unwrap();
+    assert!(edit.wait_with_output().unwrap().status.success());
+    assert!(finish().status.success());
+    let result = call("memory_search", json!({"query":"星空シート"}));
+    assert_eq!(result["wiki"][0]["review"]["counts"]["excluded"], 1);
+    let batch = call("memory_get_many", json!({"keys":[id]}));
+    let reviewed = &batch["wiki"][id];
+    assert_eq!(reviewed["state"], "partial");
+    assert_eq!(reviewed["editorial"]["result"], "checked");
+    assert_eq!(reviewed["review"]["counts"]["excluded"], 1);
+    assert_eq!(reviewed["unreflected_ids"], json!([added["id"]]));
+    assert!(!reviewed.to_string().contains("\"token\""));
     assert_eq!(result["wiki"][0]["unreflected"][0]["id"], added["id"]);
     assert_eq!(
         result["wiki"][0]["unreflected"][0]["fact"]["source"]["reference"],
@@ -519,6 +555,8 @@ fn mcp_combines_wiki_questions_and_new_records_until_a_citation_is_retracted() {
     );
     let stale = call("memory_get", json!({"key":"sheet-p30"}));
     assert_eq!(stale["wiki"][0]["state"], "stale");
+    assert_eq!(stale["wiki"][0]["content_state"], "stale");
+    assert_eq!(stale["wiki"][0]["review"]["counts"]["excluded"], 0);
     assert_eq!(stale["wiki"][0]["invalidated"][0]["id"], port["id"]);
     assert_eq!(stale["wiki"][0]["invalidated"][0]["withdrawn"], true);
     assert_eq!(stale["wiki"][0]["unreflected"], stale["records"]);

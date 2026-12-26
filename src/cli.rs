@@ -35,6 +35,8 @@ irminsul [--dir <data-directory>] <command>    Default: working directory
   source-finish <id> <version>                  Mark a verified version reviewed
   source-relocate <id> <version> <key>          Update location after moving a file
   wiki-edit                                     Publish a batch of pages and sections from stdin
+  wiki-review <page-id>                         Read current editorial decisions and tokens
+  wiki-review                                   Apply decisions for one page from stdin
   wiki-history <page-id>                        Read local editorial history, including old text
   wiki-index                                    List topics and page freshness
   wiki-serve --login <tailscale-login> [--listen <addr:port>] [--home <page-uuid>]
@@ -86,6 +88,7 @@ pub fn is_command(arg: &str) -> bool {
             | "source-relocate"
             | "wiki-edit"
             | "wiki-history"
+            | "wiki-review"
             | "wiki-index"
             | "wiki-serve"
             | "wiki-publish"
@@ -321,6 +324,7 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
             | "correct"
             | "wiki-publish"
             | "wiki-edit"
+            | "wiki-review"
             | "entity-edit"
             | "relation-edit"
             | "relation-kind-edit"]
@@ -414,6 +418,12 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
             sources::relocate(&mut db, &dir, id, version.parse()?, key)?
         }
         ["wiki-edit"] => irminsul::articles::edit(
+            &mut db,
+            &local_actor(&dir)?,
+            serde_json::from_reader(io::stdin().lock())?,
+        )?,
+        ["wiki-review", id] => irminsul::articles::editorial::inspect(&mut db, id.parse()?)?,
+        ["wiki-review"] => irminsul::articles::editorial::apply(
             &mut db,
             &local_actor(&dir)?,
             serde_json::from_reader(io::stdin().lock())?,

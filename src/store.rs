@@ -15,6 +15,8 @@ pub enum Error {
     DepthRequiresEntity,
     #[error("wiki_requires_current_lookup")]
     WikiRequiresCurrent,
+    #[error("wiki_review_required: {page} {memory}")]
+    WikiReviewRequired { page: Uuid, memory: Uuid },
     #[error("unknown_entity_id: {0}")]
     UnknownEntity(Uuid),
     #[error("duplicate_entity_id: {0}")]
@@ -52,7 +54,7 @@ pub enum Error {
 }
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
-pub const SCHEMA: i64 = 11;
+pub const SCHEMA: i64 = 12;
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// DB ヘッダを書き換えずに接続オプション（待機時間と外部キー制約）だけを設定する。
@@ -132,6 +134,9 @@ pub fn migrate(db: &mut Connection) -> Result<()> {
     if version < 11 {
         tx.execute_batch(include_str!("kind_tables.sql"))?;
         tx.execute_batch(include_str!("vocabulary.sql"))?;
+    }
+    if version < 12 {
+        tx.execute_batch(include_str!("articles/editorial.sql"))?;
     }
     tx.commit()?;
     enable_wal(db)?;
@@ -1264,6 +1269,11 @@ pub fn correct(db: &mut Connection, actor: &str, req: Correct) -> Result<Value> 
                     revisions=json_insert(revisions,'$[#]',json(?2)) WHERE id=?3",
                     params![after, audit("valid_from"), id],
                 )?;
+                // 切替が現在をまたぐと、一方は候補を外れ、もう一方は期間外から戻る。
+                // 時間の経過だけで終了した記録にも以前の採否が残り得る。
+                if (before <= &now) != (after <= now) {
+                    crate::articles::editorial::clear_record_decisions(tx, &[&prev, &id])?;
+                }
                 let occurred = fact_occurred_at_nanos(&serde_json::from_str(&prev_fact)?);
                 return Ok(
                     json!({"old":{"id":id,"version":version+1,"valid_from":after,"valid_until":end,
@@ -1290,6 +1300,9 @@ pub fn correct(db: &mut Connection, actor: &str, req: Correct) -> Result<Value> 
                     revisions=json_insert(revisions, '$[#]', json(?3)) WHERE id=?4",
             params![withdrawn, old_end, revision.to_string(), id],
         )?;
+        if withdrawn || restoring || old_end.as_ref().is_some_and(|end| end <= &now) {
+            crate::articles::editorial::clear_record_decisions(tx, &[&id])?;
+        }
         let new = next
             .map(|fact| {
                 Entry {

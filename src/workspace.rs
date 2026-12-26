@@ -421,6 +421,9 @@ fn verify(db: &Connection) -> Result<VerifyInfo, SetupError> {
     if version >= 11 {
         irminsul::vocabulary::verify(db)?;
     }
+    if version >= 12 {
+        irminsul::articles::editorial::verify(db)?;
+    }
     let result: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if result != "ok" || db.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err("database integrity check failed".into());

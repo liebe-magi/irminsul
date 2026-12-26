@@ -119,6 +119,15 @@ pub fn finish(
     if batch["through"] != through || change_token(&batch)? != token {
         return Err(Error::Conflict);
     }
+    // 資料確認や改稿は差分トークンを変えない。完了位置の確定と同じ取引で再照合する。
+    if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? >= 12 {
+        crate::articles::check_daily(
+            &tx,
+            &crate::store::timestamp(chrono::Utc::now()),
+            after,
+            through,
+        )?;
+    }
     tx.execute(
         "INSERT INTO dream_runs(through_seq, actor) VALUES (?1, ?2)",
         params![through, actor],
@@ -164,6 +173,7 @@ fn page_summary(db: &Connection, id: &str, now: &str) -> Result<Value, Error> {
         .map(|s| s.chars().take(120).collect::<String>());
     Ok(
         json!({"type":"page","id":id,"version":page["version"],"state":page["state"],
+        "content_state":page["content_state"],"editorial":page["editorial"],"review":page["review"],
         "title":page["title"],"summary":summary,"questions":page["questions"],
         "entities":entities,"relations":relations,"sources":sources,"unreflected":unreflected,
         "links":page["links"],"backlinks":page["backlinks"],"redirects":page["redirects"],

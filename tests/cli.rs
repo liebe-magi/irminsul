@@ -28,7 +28,8 @@ fn cli(dir: &Path, args: &[&str], input: Option<&Value>) -> Result<Value, String
     Ok(serde_json::from_slice(&output.stdout).unwrap())
 }
 
-const DROP_VOCABULARY: &str = "DROP TABLE vocabulary_progress; DROP TABLE kind_names;
+const DROP_VOCABULARY: &str = "DROP TRIGGER clear_article_check; DROP TABLE article_checks;
+    DROP TABLE article_decisions; DROP TABLE vocabulary_progress; DROP TABLE kind_names;
     DROP VIEW latest_kinds; DROP TABLE kind_versions;
     DROP INDEX relations_by_kind; DROP INDEX relations_by_pair; PRAGMA user_version=10;";
 
@@ -226,7 +227,7 @@ fn vocabulary_migration_preserves_lookup_and_pinned_sections() {
     .unwrap();
     let copy = root.path().join("copy");
     let read = |args: &[&str]| cli(&copy, args, None).unwrap();
-    assert_eq!(read(&["check", "--full"])["schema"], 11);
+    assert_eq!(read(&["check", "--full"])["schema"], 12);
     assert_eq!(lookup(&copy), before);
     let inventory = read(&["relation-kinds"]);
     assert_eq!(inventory["items"].as_array().unwrap().len(), 3);
@@ -631,7 +632,9 @@ fn published_wiki_is_searchable_restorable_and_separate_from_working_files() {
     publish(&page).unwrap();
     assert_eq!(
         cmd(&["wiki-index"])["pages"][0],
-        json!({"topic":"camera-a","title":"旅行機材","state":"current"})
+        json!({"topic":"camera-a","title":"旅行機材","state":"current","content_state":"current",
+            "editorial":null,"review":{"counts":{"unreviewed":0,"needs_update":0,"deferred":0,"excluded":0},
+                "previous_counts":{"needs_update":0,"deferred":0}}})
     );
     for query in ["旅行", "abc-123", "持ち出す日"] {
         let result = cmd(&["search", query]);
@@ -1031,6 +1034,7 @@ fn pending_editions_follow_wiki_citations_across_topics_until_review() {
     let wiki_only = cmd(&["search", "旅の道具"]);
     assert_eq!(wiki_only["records"], json!([]));
     assert_eq!(wiki_only["wiki"][0]["state"], "pending_review");
+    assert_eq!(wiki_only["wiki"][0]["content_state"], "pending_review");
     assert_eq!(wiki_only["wiki"][0]["pending_sources"], pending);
     assert_eq!(wiki_only["wiki"][0]["markdown"], page["markdown"]);
     assert_eq!(cmd(&["wiki-index"])["pages"][1]["state"], "pending_review");
@@ -3141,11 +3145,14 @@ fn wiki_cross_topic_sections_links_cycles_moves_and_atomic_conflicts() {
     assert_eq!(stale["evidence"], json!([]));
     assert_eq!(run(&["inspect", &b])["evidence"][0]["id"], y);
     assert_eq!(page(&c)["state"], "stale");
+    assert_eq!(page(&c)["content_state"], "stale");
+    assert!(page(&a).get("content_state").is_none());
     assert_eq!(
         page(&a)["redirect_targets"],
         json!([{"id":b,"title":null},{"id":c,"title":null}])
     );
     assert_eq!(page(&b)["state"], "partial");
+    assert_eq!(page(&b)["content_state"], "partial");
     assert_eq!(page(&b)["markdown"], "独立した解説");
     assert!(page(&b)["title"].is_null());
     assert_eq!(page(&a)["state"], "current");
@@ -3302,31 +3309,70 @@ fn dreaming_example_tracks_section_revisions_across_pages_and_allows_link_cycles
         .filter_map(|block| serde_json::from_str::<Value>(block.split_once("```")?.0).ok())
         .find(|v| v["pages"].is_array())
         .unwrap();
-    for s in batch["pages"][0]["sections"].as_array_mut().unwrap() {
-        let record = json!({"request_id":Uuid::new_v4(),"fact":{"text":s["markdown"],
+    let record = |text: &str| {
+        let input = json!({"request_id":Uuid::new_v4(),"fact":{"text":text,
             "source":{"kind":"statement","reference":"試験用台帳"}}});
-        s["sources"][0]["id"] = cli(&dir, &["record"], Some(&record)).unwrap()["id"].clone();
-    }
+        cli(&dir, &["record"], Some(&input)).unwrap()["id"].clone()
+    };
+    batch["pages"][0]["sections"][0]["sources"][0]["id"] = record("一号機は屋外測定用");
+    batch["pages"][0]["sections"][1]["sources"][0]["id"] = record("二号機は屋内専用");
     let receipt = cli(&dir, &["wiki-edit"], Some(&batch)).unwrap();
     assert_eq!(receipt["pages"].as_array().unwrap().len(), 2);
     let a = batch["pages"][0]["id"].as_str().unwrap();
     let b = batch["pages"][1]["id"].as_str().unwrap();
     let read = |id: &str| cmd(&["inspect", id])["wiki"][0].clone();
-    assert_eq!(read(a)["backlinks"], json!([b]));
-    assert_eq!(read(b)["backlinks"], json!([a]));
+    for (from, to) in [(a, b), (b, a)] {
+        let page = read(from);
+        assert_eq!(page["links"], json!([to]));
+        assert!(
+            page["markdown"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("](/wiki/{to})"))
+        );
+        assert_eq!(read(to)["backlinks"], json!([from]));
+    }
     assert_eq!(read(b)["state"], "current");
-    let mut primary = cmd(&["wiki-history", a])["editions"][0]["page"].clone();
-    primary["sections"][0]["markdown"] = json!("屋外用機種の確認事項を改訂");
+    let question = read(b)["questions"][0].as_str().unwrap().to_owned();
+    assert_eq!(cmd(&["search", &question])["wiki"][0]["id"], b);
+    let latest = |id: &str| {
+        cmd(&["wiki-history", id])["editions"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["page"]
+            .clone()
+    };
+    let mut primary = latest(a);
+    primary["sections"][0]["markdown"] = json!(format!(
+        "一号機は屋外測定用。[雨天時の確認事項](/wiki/{b})を参照。"
+    ));
     cli(&dir, &["wiki-edit"], Some(&json!({"pages":[primary]}))).unwrap();
     assert_eq!(read(b)["state"], "stale");
     assert_eq!(read(a)["state"], "current");
     assert_eq!(read(a)["sections"][1]["version"], 1);
-    assert_eq!(cmd(&["search", "防水等級"])["wiki"], json!([]));
-    let mut dependent = cmd(&["wiki-history", b])["editions"][0]["page"].clone();
+    assert_eq!(cmd(&["search", &question])["wiki"], json!([]));
+    let mut dependent = latest(b);
     dependent["sections"][0]["requires"][0]["version"] = json!(2);
     cli(&dir, &["wiki-edit"], Some(&json!({"pages":[dependent]}))).unwrap();
     assert_eq!(read(b)["state"], "current");
     assert_eq!(cmd(&["search", "防水等級"])["wiki"][0]["id"], b);
+
+    // 部分的な回答では、残る問いと新たな根拠を一緒に公開する。
+    let rating = record("一号機の防水等級は IPX4");
+    let mut revised = latest(b);
+    let section = &mut revised["sections"][0];
+    section["sources"] = json!([{"id":rating,"version":1}]);
+    section["markdown"] = json!(format!(
+        "[試験機の比較](/wiki/{a})で候補とした一号機の防水等級は IPX4。雨天試験の条件は未確認。"
+    ));
+    section["questions"] = json!(["雨天試験の条件は何か"]);
+    cli(&dir, &["wiki-edit"], Some(&json!({"pages":[revised]}))).unwrap();
+    let updated = read(b);
+    assert_eq!(updated["questions"], json!(["雨天試験の条件は何か"]));
+    assert_eq!(updated["sections"][0]["sources"][0]["id"], rating);
+    assert_eq!(cmd(&["search", &question])["wiki"], json!([]));
+    assert_eq!(cmd(&["search", "IPX4"])["wiki"][0]["id"], b);
     assert_eq!(cmd(&["check", "--full"])["integrity"], "ok");
 }
 
@@ -3623,7 +3669,7 @@ async fn viewer_checks_identity_and_follows_publication_changes() {
     let section = Uuid::new_v4();
     let edit = json!({"pages":[{"id":page,"version":0,"title":"機材一覧","sections":[
         {"id":section,"version":0,"markdown":"**展示機材**\n\n<script>alert(1)</script>\n\n![外部](https://example.test/image) [危険](javascript:alert)",
-        "sources":[{"id":memory,"version":1}]}]}]});
+        "sources":[{"id":memory,"version":1}],"entities":[entity]}]}]});
     cli(&dir, &["wiki-edit"], Some(&edit)).unwrap();
     assert!(cli(&dir, &["wiki-serve"], None).is_err());
     assert!(
@@ -3695,6 +3741,44 @@ async fn viewer_checks_identity_and_follows_publication_changes() {
     assert!(!map.contains("白いカメラ") && !map.contains("展示機材"));
     let article = read("/wiki").await;
     assert!(article.contains("<strong>展示機材</strong>") && article.contains("白いカメラ"));
+    let mut price = record();
+    price["entity_ids"] = json!([entity]);
+    price["fact"]["text"] = json!("購入価格は300円");
+    cli(&dir, &["record"], Some(&price)).unwrap();
+    let pending = read("/wiki").await;
+    assert!(pending.contains("根拠は有効") && pending.contains("未確認 1件"));
+    let snapshot = cli(&dir, &["wiki-review", &page.to_string()], None).unwrap();
+    let mut item = snapshot["review"]["items"][0].clone();
+    item["decision"] = json!("excluded");
+    item["reason"] = json!("other_question");
+    cli(
+        &dir,
+        &["wiki-review"],
+        Some(&json!({"id":page,"version":1,"items":[item],
+        "editorial":{"result":"checked","token":snapshot["token"]}})),
+    )
+    .unwrap();
+    let checked = read("/wiki").await;
+    assert!(checked.contains("見送り · 別の問い") && checked.contains("購入価格は300円"));
+    assert!(checked.contains("第1版を点検") && !checked.contains("未確認 1件"));
+    let snapshot = cli(&dir, &["wiki-review", &page.to_string()], None).unwrap();
+    let update = candidate(&snapshot["review"]["items"][0], "needs_update", "answer");
+    cli(
+        &dir,
+        &["wiki-review"],
+        Some(&json!({"id":page,"version":1,"items":[update]})),
+    )
+    .unwrap();
+    let mut revised = edit.clone();
+    revised["pages"][0]["version"] = json!(1);
+    revised["pages"][0]["sections"][0]["version"] = json!(1);
+    revised["pages"][0]["title"] = json!("機材一覧 改訂版");
+    cli(&dir, &["wiki-edit"], Some(&revised)).unwrap();
+    for path in ["/wiki/pages", "/wiki"] {
+        let body = read(path).await;
+        assert!(body.contains("未確認のうち 前回要更新 1件"), "{path}");
+        assert!(!body.contains("未確認のうち 前回保留"));
+    }
     assert!(
         !article.contains("<script>alert")
             && !article.contains("javascript:")
@@ -3710,9 +3794,27 @@ async fn viewer_checks_identity_and_follows_publication_changes() {
     ] {
         assert!(read(path).await.contains("白いカメラ"));
     }
+    // 見出しのない旧形式の記事も、未引用の価格だけではトピック名を伏せない。
+    let legacy = json!({"topic":"camera-a","markdown":"機器の説明",
+        "sources":[{"id":memory,"version":1}]});
+    cli(&dir, &["wiki-publish"], Some(&legacy)).unwrap();
+    let lookup = cli(&dir, &["inspect", "camera-a"], None).unwrap();
+    let old_page = lookup["wiki"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["topic"] == "camera-a")
+        .unwrap();
+    assert_eq!(old_page["state"], "partial");
+    assert_eq!(old_page["content_state"], "current");
+    let legacy_path = format!("/wiki/{}", old_page["id"].as_str().unwrap());
+    assert!(read(&legacy_path).await.contains("<h1>camera-a</h1>"));
+    assert!(read("/wiki/pages").await.contains("camera-a"));
     let retract = json!({"id":memory,"request_id":Uuid::new_v4(),"version":1,"reason":"取り違え",
         "revision":{"retract":{"source":{"kind":"statement","reference":"照合"}}}});
     cli(&dir, &["correct"], Some(&retract)).unwrap();
+    assert!(!read(&legacy_path).await.contains("camera-a"));
+    assert!(!read("/wiki/pages").await.contains("camera-a"));
     for path in [
         "/",
         "/wiki",
@@ -3727,4 +3829,1035 @@ async fn viewer_checks_identity_and_follows_publication_changes() {
         }
     }
     assert!(read("/wiki").await.contains("<h1>全ページ一覧</h1>"));
+}
+
+fn candidate(item: &Value, decision: &str, reason: &str) -> Value {
+    json!({"id":item["id"],"version":item["version"],"token":item["token"],
+        "decision":decision,"reason":reason})
+}
+
+#[test]
+fn wiki_reviews_are_page_local_and_conflicts_roll_back_the_batch() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let read = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let send = |cmd: &str, v: Value| cli(&dir, &[cmd], Some(&v)).unwrap();
+    let apply = |v: Value| cli(&dir, &["wiki-review"], Some(&v));
+    let entity = send("entity-edit", json!({"op":"create","name":"機器A"}))["id"].clone();
+    let add = |description: &str| {
+        let mut input = record();
+        input["fact"]["text"] = json!(description);
+        input["entity_ids"] = json!([entity]);
+        send("record", input)["id"].clone()
+    };
+    let host = add("画像を配信");
+    let price = add("価格は300円");
+    let [a, b, s] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+    let mut article = json!({"id":a,"version":0,"title":"写真配信","sections":[{"id":s,
+        "version":0,"markdown":"機器Aから配信","entities":[entity],"sources":[{"id":host,"version":1}]}]});
+    send(
+        "wiki-edit",
+        json!({"pages":[article,{"id":b,"version":0,"title":"資産","sections":[
+        {"version":0,"markdown":"機器Aの価格","sources":[{"id":price,"version":1}]}]}]}),
+    );
+    let review = || read(&["wiki-review", &a]);
+    let first = review();
+    let exclude = candidate(&first["review"]["items"][0], "excluded", "other_question");
+    let check = |snapshot: &Value| json!({"result":"checked","token":snapshot["token"]});
+    let new_id = add("配信先を変更");
+    let before = changes(&dir);
+    let structure = read(&["dream-review", "structure"]);
+    // ページ全体の点検と違い、一件の判断は無関係な新着と両立する。
+    assert_eq!(
+        apply(json!({"id":a,"version":1,"items":[exclude],"editorial":check(&first)})).unwrap_err(),
+        "version_conflict"
+    );
+    assert_eq!(review()["review"]["counts"]["unreviewed"], 2);
+    let batch = json!({"id":a,"version":1,"items":[exclude]});
+    assert_eq!(apply(batch.clone()).unwrap()["changed"], 1);
+    assert_eq!(apply(batch).unwrap_err(), "version_conflict");
+    let current = review();
+    assert_eq!(current["content_state"], "current");
+    let same = candidate(&current["review"]["items"][0], "excluded", "other_question");
+    assert_eq!(
+        apply(json!({"id":a,"version":1,"items":[same]})).unwrap()["changed"],
+        0
+    );
+    assert_eq!(review(), current);
+    let update = candidate(&current["review"]["items"][1], "needs_update", "answer");
+    assert_eq!(update["id"], new_id);
+    assert_eq!(
+        apply(json!({"id":a,"version":1,"items":[update],"editorial":check(&current)}))
+            .unwrap_err(),
+        "invalid_input"
+    );
+    assert_eq!(review(), current);
+    let mut invalid = update.clone();
+    invalid["reason"] = json!("other_question");
+    assert_eq!(
+        apply(json!({"id":a,"version":1,"items":[invalid]})).unwrap_err(),
+        "invalid_input"
+    );
+    apply(json!({"id":a,"version":1,"items":[update]})).unwrap();
+    let second = read(&["wiki-review", &b]);
+    apply(json!({"id":b,"version":1,"editorial":{"result":"revise","token":second["token"]}}))
+        .unwrap();
+    let many = read(&["inspect-many", &a, &b]);
+    assert_eq!(many["wiki"][&a]["state"], "partial");
+    assert_eq!(many["wiki"][&a]["content_state"], "current");
+    assert_eq!(many["wiki"][&a]["unreflected_ids"], json!([price, new_id]));
+    assert_eq!(
+        many["wiki"][&a]["review"]["counts"],
+        json!({"excluded":1,"needs_update":1,"unreviewed":0,"deferred":0})
+    );
+    assert_eq!(many["wiki"][&b]["editorial"]["result"], "revise");
+    assert_eq!(many["wiki"][&b]["sources"][0]["id"], price);
+    assert!(
+        many["records"][price.as_str().unwrap()]
+            .get("decision")
+            .is_none()
+    );
+    assert!(!many.to_string().contains("\"token\""));
+    assert_eq!(changes(&dir), before);
+    assert_eq!(
+        read(&["wiki-history", &a])["editions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        cli(
+            &dir,
+            &[
+                "finish-review",
+                "structure",
+                structure["token"].as_str().unwrap()
+            ],
+            None
+        )
+        .unwrap_err(),
+        "version_conflict"
+    );
+    let prev = review();
+    apply(json!({"id":a,"version":1,"editorial":{"result":"revise","token":prev["token"]}}))
+        .unwrap();
+    article["version"] = json!(1);
+    article["sections"][0]["version"] = json!(1);
+    article["sections"][0]["markdown"] = json!("機器Aで写真配信");
+    send("wiki-edit", json!({"pages":[article]}));
+    let revised = review();
+    assert!(revised["editorial"].is_null());
+    assert_eq!(revised["review"]["counts"]["unreviewed"], 2);
+    assert_eq!(revised["review"]["items"][1]["previous"], "needs_update");
+    assert_eq!(
+        apply(json!({"id":a,"version":2,"editorial":check(&revised)})).unwrap_err(),
+        "invalid_input"
+    );
+    let hold = candidate(
+        &revised["review"]["items"][1],
+        "deferred",
+        "insufficient_evidence",
+    );
+    apply(json!({"id":a,"version":2,"items":[hold]})).unwrap();
+    let mut cancel = candidate(&review()["review"]["items"][1], "unreviewed", "");
+    cancel.as_object_mut().unwrap().remove("reason");
+    apply(json!({"id":a,"version":2,"items":[cancel]})).unwrap();
+    assert_eq!(review()["review"]["counts"]["unreviewed"], 2);
+}
+
+#[test]
+fn wiki_review_migration_restore_and_forget_keep_evidence_separate() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "old", "editor"], None).unwrap();
+    let old = root.path().join("old");
+    let source = cli(&old, &["record"], Some(&record())).unwrap();
+    let mut extra = record();
+    extra["fact"]["text"] = json!("旧い価格");
+    let price = cli(&old, &["record"], Some(&extra)).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    cli(&old,&["wiki-publish"],Some(&json!({"topic":"camera-a","markdown":"# カメラ","sources":[{"id":source["id"],"version":1}]}))).unwrap();
+    let id = cli(&old, &["inspect", "camera-a"], None).unwrap()["wiki"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    Connection::open(old.join("irminsul.sqlite3")).unwrap().execute_batch(
+        "DROP TRIGGER clear_article_check; DROP TABLE article_checks; DROP TABLE article_decisions; PRAGMA user_version=11;").unwrap();
+    let restore = |dir: &Path, name: &str| {
+        let file = cli(dir, &["backup"], None).unwrap();
+        cli(
+            root.path(),
+            &["restore", file["backup"].as_str().unwrap(), name, "editor"],
+            None,
+        )
+        .unwrap();
+        root.path().join(name)
+    };
+    let dir = restore(&old, "tree");
+    assert_eq!(cli(&old, &["check"], None).unwrap()["schema"], 11);
+    let read = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let review = || read(&["wiki-review", &id]);
+    let snapshot = review();
+    assert_eq!(snapshot["review"]["counts"]["unreviewed"], 1);
+    assert!(snapshot["editorial"].is_null());
+    let choice = candidate(&snapshot["review"]["items"][0], "excluded", "no_impact");
+    let saved = cli(
+        &dir,
+        &["wiki-review"],
+        Some(&json!({"id":id,"version":1,
+        "editorial":{"token":snapshot["token"],"result":"checked"},"items":[choice]})),
+    )
+    .unwrap();
+    assert_eq!(saved["changed"], 2);
+    let copy = restore(&dir, "copy");
+    assert_eq!(cli(&copy, &["wiki-review", &id], None).unwrap(), review());
+    let preview = read(&["forget", &price, "--dry-run"]);
+    assert_eq!(preview["affected_wiki"][0]["removed_decision"], price);
+    assert_eq!(review()["review"]["counts"]["excluded"], 1);
+    let receipt = read(&["forget", &price, "--yes", "--reason", "試験"]);
+    assert_eq!(preview["affected_wiki"], receipt["affected_wiki"]);
+    assert_eq!(review()["review"]["items"], json!([]));
+    assert_eq!(review()["editorial"]["result"], "checked");
+    assert_eq!(read(&["check", "--full"])["schema"], 12);
+    let db = Connection::open(dir.join("irminsul.sqlite3")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM article_decisions", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn wiki_review_rechecks_only_changed_candidates_and_preserves_source_warnings() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let read = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let send = |cmd: &str, v: Value| cli(&dir, &[cmd], Some(&v)).unwrap();
+    let a = send("entity-edit", json!({"op":"create","name":"機器A"}))["id"].clone();
+    let file = dir.join("sources/gear.md");
+    std::fs::write(&file, "価格台帳").unwrap();
+    let doc = read(&["source-register", "gear.md"]);
+    let doc_id = doc["id"].as_str().unwrap();
+    let source = send("record", record());
+    let mut price = record();
+    price["fact"]["text"] = json!("価格は100円");
+    price["fact"]["source"]["document"] = json!({"id":doc_id,"version":1});
+    let price_id = send("record", price)["id"].clone();
+    let mut label = record();
+    label["fact"]["text"] = json!("備品の別名");
+    label["mentions"] = json!(["試作機"]);
+    send("record", label);
+    send(
+        "wiki-publish",
+        json!({"topic":"camera-a","markdown":"# 機材","sources":[{"id":source["id"],"version":1}]}),
+    );
+    let original = read(&["inspect", "camera-a"]);
+    let page = original["wiki"][0]["id"].as_str().unwrap();
+    let mention = &original["wiki"][0]["unreflected"][1]["mentions"][0];
+    let review = || read(&["wiki-review", page]);
+    let initial = review();
+    let exclude =
+        |i: usize| candidate(&initial["review"]["items"][i], "excluded", "other_question");
+    send(
+        "wiki-review",
+        json!({"id":page,"version":1,"items":[exclude(0),exclude(1)]}),
+    );
+    assert_eq!(review()["review"]["counts"]["excluded"], 2);
+    send(
+        "entity-edit",
+        json!({"op":"assign","mention_id":mention["id"],"version":1,"entity_id":a}),
+    );
+    let reassigned = review();
+    assert_eq!(reassigned["review"]["items"][0]["decision"], "excluded");
+    assert_eq!(reassigned["review"]["items"][1]["decision"], "unreviewed");
+    std::fs::write(&file, "台帳の新版").unwrap();
+    read(&["source-register", "gear.md"]);
+    assert_eq!(review()["review"]["counts"]["unreviewed"], 2);
+    assert_eq!(review()["content_state"], "current");
+    let pending = candidate(
+        &review()["review"]["items"][0],
+        "deferred",
+        "insufficient_evidence",
+    );
+    send(
+        "wiki-review",
+        json!({"id":page,"version":1,"items":[pending]}),
+    );
+    read(&["source-finish", doc_id, "2"]);
+    let reset = review();
+    assert_eq!(reset["review"]["items"][0]["previous"], "deferred");
+    assert_eq!(reset["review"]["counts"]["unreviewed"], 2);
+
+    let id = Uuid::new_v4().to_string();
+    send(
+        "wiki-edit",
+        json!({"pages":[{"id":id,"version":0,"title":"台帳の説明","sections":[
+        {"version":0,"markdown":"価格の説明","sources":[{"id":price_id,"version":1}]},
+        {"version":0,"markdown":"機種の説明","sources":[{"id":source["id"],"version":1}]}]}]}),
+    );
+    std::fs::write(&file, "台帳の第3版").unwrap();
+    read(&["source-register", "gear.md"]);
+    assert_eq!(
+        read(&["wiki-review", &id])["content_state"],
+        "pending_review"
+    );
+    send(
+        "correct",
+        json!({"request_id":Uuid::new_v4(),"id":source["id"],"version":1,"reason":"試験",
+        "revision":{"retract":{"source":{"kind":"statement","reference":"確認"}}}}),
+    );
+    let partial = read(&["inspect", &id])["wiki"][0].clone();
+    assert_eq!(partial["content_state"], "partial");
+    assert_eq!(partial["pending_sources"][0]["latest_version"], 3);
+    assert_eq!(partial["markdown"], "価格の説明");
+    let token = read(&["wiki-review", &id])["token"].clone();
+    assert_eq!(
+        cli(
+            &dir,
+            &["wiki-review"],
+            Some(&json!({"id":id,"version":1,
+        "editorial":{"result":"checked","token":token}}))
+        )
+        .unwrap_err(),
+        "invalid_input"
+    );
+}
+
+fn review_fixture(dir: &Path) -> (String, Value, Value) {
+    let send = |cmd: &str, input: Value| cli(dir, &[cmd], Some(&input)).unwrap();
+    let source = send("record", record());
+    let mut second = record();
+    second["fact"]["text"] = json!("予備電池も付属");
+    let extra = send("record", second);
+    let cite = |r: Value| json!({"id":r["id"],"version":1});
+    let a = cite(source);
+    send(
+        "wiki-publish",
+        json!({"topic":"camera-a","markdown":"白いカメラ","sources":[a]}),
+    );
+    let page = cli(dir, &["inspect", "camera-a"], None).unwrap()["wiki"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    (page, a, cite(extra))
+}
+
+#[test]
+fn review_regression_cancellation_does_not_revive_old_tokens() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let (id, _, _) = review_fixture(&dir);
+    let read = || cli(&dir, &["wiki-review", &id], None).unwrap();
+    let apply = |v: Value| cli(&dir, &["wiki-review"], Some(&v));
+    let first = read();
+    let old_item = candidate(&first["review"]["items"][0], "excluded", "no_impact");
+    let old_check = json!({"result":"checked","token":first["token"]});
+    let cancel = |snapshot: &Value| {
+        let item = &snapshot["review"]["items"][0];
+        json!({"id":id,"version":1,
+            "items":[{"id":item["id"],"version":1,"token":item["token"],"decision":"unreviewed"}],
+            "editorial":{"result":"unreviewed","token":snapshot["token"]}})
+    };
+    assert_eq!(apply(cancel(&first)).unwrap()["changed"], 0);
+    assert_eq!(
+        apply(json!({"id":id,"version":1,"items":[old_item],"editorial":old_check})).unwrap()["changed"],
+        2
+    );
+    assert_eq!(apply(cancel(&read())).unwrap()["changed"], 2);
+    let cleared = read();
+    assert!(cleared["editorial"].is_null());
+    assert_eq!(cleared["review"]["counts"]["unreviewed"], 1);
+    assert_eq!(apply(cancel(&cleared)).unwrap()["changed"], 0);
+    assert_eq!(
+        apply(json!({"id":id,"version":1,"items":[old_item]})).unwrap_err(),
+        "version_conflict"
+    );
+    assert_eq!(
+        apply(json!({"id":id,"version":1,"editorial":old_check})).unwrap_err(),
+        "version_conflict"
+    );
+    assert_eq!(read(), cleared);
+    // 候補を変更しない点検だけの往復でも、ページの照合値は戻らない。
+    let check =
+        json!({"id":id,"version":1,"editorial":{"result":"checked","token":cleared["token"]}});
+    apply(check.clone()).unwrap();
+    assert_eq!(apply(cancel(&read())).unwrap()["changed"], 1);
+    assert_eq!(apply(check).unwrap_err(), "version_conflict");
+    assert_eq!(read()["review"], cleared["review"]);
+}
+
+#[test]
+fn review_regression_citation_resolves_previous_decisions() {
+    for legacy in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+        let dir = root.path().join("tree");
+        let (id, a, b) = review_fixture(&dir);
+        let read = || cli(&dir, &["wiki-review", &id], None).unwrap();
+        let send = |cmd: &str, v: Value| cli(&dir, &[cmd], Some(&v)).unwrap();
+        let publish = |version: i64, sources: Value| {
+            if legacy {
+                send(
+                    "wiki-publish",
+                    json!({"topic":"camera-a","markdown":"カメラの構成","sources":sources}),
+                );
+            } else {
+                send(
+                    "wiki-edit",
+                    json!({"pages":[{"id":id,"version":version,"title":"カメラ",
+                    "sections":[{"version":0,"markdown":"カメラの構成","sources":sources}]}]}),
+                );
+            }
+        };
+        let item = candidate(&read()["review"]["items"][0], "needs_update", "answer");
+        send("wiki-review", json!({"id":id,"version":1,"items":[item]}));
+        publish(1, json!([a, b]));
+        assert_eq!(read()["review"]["items"], json!([]));
+        publish(2, json!([a]));
+        let again = read();
+        let item = &again["review"]["items"][0];
+        assert_eq!(item["id"], b["id"]);
+        assert_eq!(item["decision"], "unreviewed");
+        assert!(item.get("previous").is_none(), "{again}");
+        send(
+            "wiki-review",
+            json!({"id":id,"version":3,"editorial":{"result":"checked","token":again["token"]}}),
+        );
+    }
+}
+
+#[test]
+fn review_regression_indirect_citation_resolves_a_deferral_only_on_its_own_page() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let (id, a, b) = review_fixture(&dir);
+    let read = || cli(&dir, &["wiki-review", &id], None).unwrap();
+    let send = |cmd: &str, v: Value| cli(&dir, &[cmd], Some(&v)).unwrap();
+    let item = candidate(
+        &read()["review"]["items"][0],
+        "deferred",
+        "insufficient_evidence",
+    );
+    send("wiki-review", json!({"id":id,"version":1,"items":[item]}));
+    let section = Uuid::new_v4();
+    send(
+        "wiki-edit",
+        json!({"pages":[{"version":0,"title":"付属品","sections":[
+        {"id":section,"version":0,"markdown":"予備電池","sources":[b]}]}]}),
+    );
+    assert_eq!(read()["review"]["counts"]["deferred"], 1);
+    send(
+        "wiki-edit",
+        json!({"pages":[{"id":id,"version":1,"title":"カメラ","sections":[
+        {"version":0,"markdown":"予備電池つき","sources":[a],"requires":[{"id":section,"version":1}]}]}]}),
+    );
+    assert_eq!(read()["review"]["items"], json!([]));
+    send(
+        "wiki-edit",
+        json!({"pages":[{"id":id,"version":2,"title":"カメラ","sections":[
+        {"version":0,"markdown":"白いカメラ","sources":[a]}]}]}),
+    );
+    let again = read();
+    assert_eq!(again["review"]["items"][0]["id"], b["id"]);
+    assert!(again["review"]["items"][0].get("previous").is_none());
+}
+
+#[test]
+fn review_regression_link_target_change_invalidates_page_check_only() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let (id, a, _) = review_fixture(&dir);
+    let [target, section] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+    let edit = |pages: Value| cli(&dir, &["wiki-edit"], Some(&json!({"pages":pages}))).unwrap();
+    edit(
+        json!([{"id":id,"version":1,"title":"カメラ","links":[target],"sections":[{
+        "version":0,"markdown":format!("[手順](/wiki/{target}#section-{section})"),"sources":[a]}]},
+        {"id":target,"version":0,"title":"手順","sections":[{"id":section,"version":0,"markdown":"手順A","sources":[a]}]}]),
+    );
+    let read = || cli(&dir, &["wiki-review", &id], None).unwrap();
+    let first = read();
+    edit(
+        json!([{"id":target,"version":1,"title":"手順","sections":[{"version":0,"markdown":"手順B","sources":[a]}]}]),
+    );
+    let item = candidate(&first["review"]["items"][0], "needs_update", "link");
+    let apply = |v: Value| cli(&dir, &["wiki-review"], Some(&v));
+    assert_eq!(
+        apply(json!({"id":id,"version":2,"editorial":{"result":"checked","token":first["token"]}}))
+            .unwrap_err(),
+        "version_conflict"
+    );
+    assert_eq!(read()["review"], first["review"]);
+    assert_eq!(
+        apply(json!({"id":id,"version":2,"items":[item]})).unwrap()["changed"],
+        1
+    );
+}
+
+#[test]
+fn review_regression_entity_change_only_invalidates_its_own_candidates() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let send = |cmd: &str, v: Value| cli(&dir, &[cmd], Some(&v)).unwrap();
+    let [x, y] = ["機器X", "機器Y"]
+        .map(|name| send("entity-edit", json!({"op":"create","name":name}))["id"].clone());
+    let add = |text: &str, ids: Value| {
+        let mut input = record();
+        input["fact"]["text"] = json!(text);
+        input["entity_ids"] = ids;
+        send("record", input)["id"].clone()
+    };
+    let source = add("併用する", json!([x, y]));
+    let first_id = add("価格X", json!([x]));
+    let second_id = add("価格Y", json!([y]));
+    let id = Uuid::new_v4().to_string();
+    send(
+        "wiki-edit",
+        json!({"pages":[{"id":id,"version":0,"title":"機材構成","sections":[
+        {"version":0,"markdown":"併用する","entities":[x,y],"sources":[{"id":source,"version":1}]}]}]}),
+    );
+    let read = || cli(&dir, &["wiki-review", &id], None).unwrap();
+    let items: Vec<_> = read()["review"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| candidate(r, "excluded", "other_question"))
+        .collect();
+    send("wiki-review", json!({"id":id,"version":1,"items":items}));
+    let before = read();
+    send(
+        "entity-edit",
+        json!({"op":"alias_add","id":x,"version":1,"alias":"予備機"}),
+    );
+    let after = read();
+    let items = &after["review"]["items"];
+    assert_eq!(items[0]["id"], first_id);
+    assert_eq!(items[0]["decision"], "unreviewed");
+    assert_eq!(items[1]["id"], second_id);
+    assert_eq!(items[1]["decision"], "excluded");
+    assert_eq!(items[1], before["review"]["items"][1]);
+    assert_ne!(after["token"], before["token"]);
+    // X と Y が同一になれば、Y 自身の版が変わらなくても照合し直す。
+    send(
+        "entity-edit",
+        json!({"op":"merge","id":x,"version":2,"into":y,"reason":"同一の機器"}),
+    );
+    assert_eq!(read()["review"]["counts"]["unreviewed"], 2);
+}
+
+#[test]
+fn rereview_daily_finish_rechecks_decisions_after_source_finish() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let read = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let send = |cmd: &str, input: Value| cli(&dir, &[cmd], Some(&input)).unwrap();
+    let file = dir.join("sources/camera.md");
+    std::fs::write(&file, "台帳").unwrap();
+    let doc = read(&["source-register", "camera.md"]);
+    let mut source = record();
+    source["fact"]["source"]["document"] = json!({"id":doc["id"],"version":1});
+    let a = send("record", source);
+    let mut extra = record();
+    extra["fact"]["text"] = json!("購入価格");
+    let b = send("record", extra);
+    send(
+        "wiki-publish",
+        json!({"topic":"camera-a","markdown":"機材","sources":[{"id":a["id"],"version":1}]}),
+    );
+    let id = read(&["inspect", "camera-a"])["wiki"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::write(&file, "台帳 改訂版").unwrap();
+    read(&["source-register", "camera.md"]);
+    let batch = changes(&dir);
+    let decide = |decision, reason| {
+        let item = candidate(
+            &read(&["wiki-review", &id])["review"]["items"][0],
+            decision,
+            reason,
+        );
+        assert_eq!(item["id"], b["id"]);
+        send("wiki-review", json!({"id":id,"version":1,"items":[item]}));
+    };
+    decide("excluded", "no_impact");
+    read(&["source-finish", doc["id"].as_str().unwrap(), "2"]);
+    assert_eq!(
+        read(&["wiki-review", &id])["review"]["counts"]["unreviewed"],
+        1
+    );
+    let blocked = format!("wiki_review_required: {id} {}", b["id"].as_str().unwrap());
+    assert_eq!(finish_changes(&dir, &batch).unwrap_err(), blocked);
+    assert_eq!(changes(&dir), batch);
+    decide("needs_update", "answer");
+    assert_eq!(finish_changes(&dir, &batch).unwrap_err(), blocked);
+    decide("deferred", "insufficient_evidence");
+    // 取得後の新着は次回の範囲。再照合済みの保留も完了を妨げない。
+    let mut next = record();
+    next["fact"]["text"] = json!("新着");
+    let pending = send("record", next);
+    assert_eq!(
+        finish_changes(&dir, &batch).unwrap()["last_dream"],
+        batch["through"]
+    );
+    assert_eq!(changes(&dir)["changes"][0]["id"], pending["id"]);
+    // 同じ ID でも、差分取得後に復帰した新版の判断は次の範囲に属する。
+    let before_restore = changes(&dir);
+    for (version, op) in [(1, "retract"), (2, "restore")] {
+        send(
+            "correct",
+            json!({"request_id":Uuid::new_v4(),"id":pending["id"],"version":version,
+            "reason":"確認","revision":{(op):{"source":{"kind":"statement","reference":"確認"}}}}),
+        );
+    }
+    finish_changes(&dir, &before_restore).unwrap();
+    let restored = changes(&dir);
+    assert_eq!(restored["changes"][1]["version"], 3);
+    assert_eq!(
+        finish_changes(&dir, &restored).unwrap_err(),
+        format!(
+            "wiki_review_required: {id} {}",
+            pending["id"].as_str().unwrap()
+        )
+    );
+}
+
+#[test]
+fn rereview_scope_gap_clears_previous_but_keeps_continuous_candidates() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let send = |cmd: &str, v: Value| cli(&dir, &[cmd], Some(&v)).unwrap();
+    let [x, y] = ["機材X", "機材Y"]
+        .map(|name| send("entity-edit", json!({"op":"create","name":name}))["id"].clone());
+    let add = |text: &str, entities: Value| {
+        let mut input = record();
+        input["fact"]["text"] = json!(text);
+        input["entity_ids"] = entities;
+        send("record", input)["id"].clone()
+    };
+    let a = add("併用", json!([x, y]));
+    let b = add("Xの設定", json!([x]));
+    let c = add("共通の設定", json!([x, y]));
+    let id = Uuid::new_v4().to_string();
+    let publish = |version: i64, subject: &Value| {
+        send(
+            "wiki-edit",
+            json!({"pages":[{"id":id,"version":version,"title":"構成",
+         "sections":[{"version":0,"entities":[subject],"markdown":"設定","sources":[{"id":a,"version":1}]}]}]}),
+        );
+    };
+    let read = || cli(&dir, &["wiki-review", &id], None).unwrap();
+    publish(0, &x);
+    let first = read();
+    let items = &first["review"]["items"];
+    send(
+        "wiki-review",
+        json!({"id":id,"version":1,"items":[
+        candidate(&items[0],"needs_update","scope"),candidate(&items[1],"deferred","identity")]}),
+    );
+    publish(1, &y);
+    let second = read();
+    assert_eq!(second["review"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(second["review"]["items"][0]["id"], c);
+    send(
+        "wiki-review",
+        json!({"id":id,"version":2,"editorial":{"result":"checked","token":second["token"]}}),
+    );
+    publish(2, &x);
+    let third = read();
+    let items = &third["review"]["items"];
+    assert_eq!(items[0]["id"], b);
+    assert_eq!(items[0]["decision"], "unreviewed");
+    assert!(items[0].get("previous").is_none());
+    assert_eq!(items[1]["previous"], "deferred");
+    send(
+        "wiki-review",
+        json!({"id":id,"version":3,"editorial":{"result":"checked","token":third["token"]}}),
+    );
+}
+
+#[test]
+fn rereview_index_breaks_down_unreviewed_without_double_counting() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let (id, a, _) = review_fixture(&dir);
+    let send = |cmd: &str, v: Value| cli(&dir, &[cmd], Some(&v)).unwrap();
+    for text in ["設定", "購入日"] {
+        let mut input = record();
+        input["fact"]["text"] = json!(text);
+        send("record", input);
+    }
+    let read = || cli(&dir, &["wiki-review", &id], None).unwrap();
+    let first = read();
+    let items = &first["review"]["items"];
+    send(
+        "wiki-review",
+        json!({"id":id,"version":1,"items":[
+        candidate(&items[0],"needs_update","scope"),candidate(&items[1],"deferred","identity")]}),
+    );
+    send(
+        "wiki-publish",
+        json!({"topic":"camera-a","markdown":"機材","sources":[a]}),
+    );
+    let index = || cli(&dir, &["wiki-index"], None).unwrap()["pages"][0]["review"].clone();
+    let summary = index();
+    assert!(summary.get("items").is_none());
+    assert_eq!(
+        summary["counts"],
+        json!({"unreviewed":3,"deferred":0,"needs_update":0,"excluded":0})
+    );
+    assert_eq!(
+        summary["previous_counts"],
+        json!({"needs_update":1,"deferred":1})
+    );
+    let again = read();
+    assert_eq!(
+        again["review"]["previous_counts"],
+        summary["previous_counts"]
+    );
+    let item = candidate(&again["review"]["items"][0], "excluded", "no_impact");
+    send("wiki-review", json!({"id":id,"version":2,"items":[item]}));
+    assert_eq!(
+        index()["previous_counts"],
+        json!({"needs_update":0,"deferred":1})
+    );
+}
+
+#[test]
+fn rereview_forget_previews_scope_loss_when_only_one_section_is_removed() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let send = |cmd: &str, input: Value| cli(&dir, &[cmd], Some(&input)).unwrap();
+    let entity = send("entity-edit", json!({"op":"create","name":"機材X"}))["id"].clone();
+    let add = |text: &str, entities: Value| {
+        let mut input = record();
+        input["fact"]["text"] = json!(text);
+        input["entity_ids"] = entities;
+        send("record", input)["id"].clone()
+    };
+    let x = add("設定根拠", json!([entity]));
+    let y = add("機材価格", json!([entity]));
+    let z = add("共通の注意事項", json!([]));
+    let id = Uuid::new_v4().to_string();
+    send(
+        "wiki-edit",
+        json!({"pages":[{"id":id,"version":0,"title":"機材",
+        "sections":[{"version":0,"markdown":"設定","entities":[entity],"sources":[{"id":x,"version":1}]},
+            {"version":0,"markdown":"注意","sources":[{"id":z,"version":1}]}]}]}),
+    );
+    let review = || cli(&dir, &["wiki-review", &id], None).unwrap();
+    let item = candidate(&review()["review"]["items"][0], "needs_update", "scope");
+    send("wiki-review", json!({"id":id,"version":1,"items":[item]}));
+    let source = x.as_str().unwrap();
+    let preview = cli(&dir, &["forget", source, "--dry-run"], None).unwrap();
+    assert!(
+        preview["affected_wiki"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"id":id,"removed_decision":y}))
+    );
+    assert_eq!(review()["review"]["counts"]["needs_update"], 1);
+    let receipt = cli(&dir, &["forget", source, "--reason", "試験", "--yes"], None).unwrap();
+    assert_eq!(receipt["affected_wiki"], preview["affected_wiki"]);
+    assert_eq!(review()["review"]["items"], json!([]));
+    let db = Connection::open(dir.join("irminsul.sqlite3")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM article_decisions", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn editorial_restored_record_starts_without_the_retracted_decision() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let (id, _, extra) = review_fixture(&dir);
+    let read = || cli(&dir, &["wiki-review", &id], None).unwrap();
+    let save = |v: Value| cli(&dir, &["wiki-review"], Some(&v)).unwrap();
+    let item = candidate(&read()["review"]["items"][0], "needs_update", "answer");
+    let initial_token = item["token"].clone();
+    save(json!({"id":id,"version":1,"items":[item]}));
+    let correct = |version: i64, op: &str| {
+        let input = json!({
+            "request_id":Uuid::new_v4(),"id":extra["id"],"version":version,"reason":"再確認",
+            "revision":{(op):{"source":{"kind":"statement","reference":"確認"}}}
+        });
+        cli(&dir, &["correct"], Some(&input)).unwrap()
+    };
+    correct(1, "retract");
+    assert_eq!(read()["review"]["items"], json!([]));
+    correct(2, "restore");
+    let restored = read();
+    let item = &restored["review"]["items"][0];
+    assert_eq!(item["id"], extra["id"]);
+    assert_eq!(item["version"], 3);
+    assert_eq!(item["decision"], "unreviewed");
+    assert!(item.get("previous").is_none());
+    assert_eq!(restored["review"]["previous_counts"]["needs_update"], 0);
+    let mut stale = candidate(item, "needs_update", "answer");
+    stale["token"] = initial_token;
+    assert_eq!(
+        cli(
+            &dir,
+            &["wiki-review"],
+            Some(&json!({"id":id,"version":1,"items":[stale]}))
+        )
+        .unwrap_err(),
+        "version_conflict"
+    );
+    save(json!({"id":id,"version":1,"editorial":{"result":"checked","token":restored["token"]}}));
+}
+
+#[test]
+fn editorial_retime_preserves_only_continuous_candidates_on_both_sides() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let (id, _, extra) = review_fixture(&dir);
+    let read = || cli(&dir, &["wiki-review", &id], None).unwrap();
+    let send = |cmd: &str, v: Value| cli(&dir, &[cmd], Some(&v)).unwrap();
+    let decide = |decision: &str, reason: &str| {
+        let item = candidate(&read()["review"]["items"][0], decision, reason);
+        send("wiki-review", json!({"id":id,"version":1,"items":[item]}));
+    };
+    let source = json!({"kind":"statement","reference":"確認"});
+    decide("needs_update", "answer");
+    let change = send(
+        "correct",
+        json!({
+            "request_id":Uuid::new_v4(),"id":extra["id"],"version":1,"reason":"交換",
+            "revision":{"change":{"at":"2025-02-01T00:00:00Z",
+                "replacement":{"text":"電池を交換","source":source}}}
+        }),
+    );
+    let next = &change["new"]["id"];
+    let retime = |version: i64, at: &str| {
+        send(
+            "correct",
+            json!({
+                "request_id":Uuid::new_v4(),"id":next,"version":version,"reason":"交換日を訂正",
+                "revision":{"retime":{"at":at,"previous_id":extra["id"],
+                    "previous_version":version+1,"source":source}}
+            }),
+        );
+        read()["review"]["items"].clone()
+    };
+    assert_eq!(read()["review"]["items"][0]["id"], *next);
+    decide("deferred", "identity");
+    let past = retime(1, "2025-03-01T00:00:00Z");
+    assert_eq!(past[0]["previous"], "deferred");
+    let future = retime(2, "2099-01-01T00:00:00Z");
+    assert_eq!(future[0]["id"], extra["id"]);
+    assert_eq!(future[0]["decision"], "unreviewed");
+    assert!(future[0].get("previous").is_none());
+    decide("needs_update", "answer");
+    let later = retime(3, "2099-02-01T00:00:00Z");
+    assert_eq!(later[0]["previous"], "needs_update");
+    let past = retime(4, "2025-04-01T00:00:00Z");
+    assert_eq!(past[0]["id"], *next);
+    assert!(past[0].get("previous").is_none());
+    let future = retime(5, "2099-03-01T00:00:00Z");
+    assert_eq!(future[0]["id"], extra["id"]);
+    assert!(future[0].get("previous").is_none());
+    send(
+        "wiki-review",
+        json!({"id":id,"version":1,"editorial":{"result":"checked","token":read()["token"]}}),
+    );
+}
+
+#[test]
+fn editorial_reassignment_clears_only_decisions_that_left_the_page() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let send = |cmd: &str, v: Value| cli(&dir, &[cmd], Some(&v)).unwrap();
+    let [x, y, z] = ["機材X", "機材Y", "機材Z"]
+        .map(|name| send("entity-edit", json!({"op":"create","name":name}))["id"].clone());
+    let add = |text: &str, ids: Value| {
+        let mut input = record();
+        input["entity_ids"] = ids;
+        input["fact"]["text"] = json!(text);
+        send("record", input)["id"].clone()
+    };
+    let a = add("構成", json!([x, z]));
+    let b = add("設定", json!([x, z]));
+    let mention =
+        cli(&dir, &["inspect", b.as_str().unwrap()], None).unwrap()["records"][0]["mentions"][0]
+            .clone();
+    assert_eq!(mention["entity_id"], x);
+    let [single, shared] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+    let article = |id: &str, entities: Value| {
+        json!({"id":id,"title":id,"version":0,"sections":[
+        {"version":0,"markdown":"構成","sources":[{"id":a,"version":1}],"entities":entities}]})
+    };
+    send(
+        "wiki-edit",
+        json!({"pages":[article(&single,json!([x])),article(&shared,json!([x,z]))]}),
+    );
+    let read = |id: &str| cli(&dir, &["wiki-review", id], None).unwrap();
+    for id in [&single, &shared] {
+        let item = candidate(&read(id)["review"]["items"][0], "needs_update", "answer");
+        send("wiki-review", json!({"id":id,"version":1,"items":[item]}));
+    }
+    let assign = |v: i64, entity: &Value| {
+        send(
+            "entity-edit",
+            json!({"op":"assign","mention_id":mention["id"],"version":v,"entity_id":entity}),
+        )
+    };
+    assign(1, &y);
+    let empty = read(&single);
+    assert_eq!(empty["review"]["items"], json!([]));
+    assert_eq!(
+        read(&shared)["review"]["items"][0]["previous"],
+        "needs_update"
+    );
+    send(
+        "wiki-review",
+        json!({"id":single,"version":1,"editorial":{"result":"checked","token":empty["token"]}}),
+    );
+    assign(2, &x);
+    let again = read(&single);
+    assert_eq!(again["review"]["items"][0]["decision"], "unreviewed");
+    assert!(again["review"]["items"][0].get("previous").is_none());
+    assert_eq!(again["review"]["previous_counts"]["needs_update"], 0);
+    assert_eq!(
+        read(&shared)["review"]["items"][0]["previous"],
+        "needs_update"
+    );
+    send(
+        "wiki-review",
+        json!({"id":single,"version":1,"editorial":{"result":"checked","token":again["token"]}}),
+    );
+}
+
+#[test]
+fn editorial_unmerge_and_unassign_end_a_deferral_when_the_last_match_is_lost() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let send = |cmd: &str, v: Value| cli(&dir, &[cmd], Some(&v)).unwrap();
+    let edit = |v: Value| send("entity-edit", v);
+    let [x, y] =
+        ["機材X", "機材Y"].map(|name| edit(json!({"op":"create","name":name}))["id"].clone());
+    let mut a = record();
+    a["entity_ids"] = json!([x]);
+    let a = send("record", a);
+    let mut b = record();
+    b["fact"]["text"] = json!("確認中の仕様");
+    b["entity_ids"] = json!([y]);
+    let b = send("record", b);
+    let mention =
+        cli(&dir, &["inspect", b["id"].as_str().unwrap()], None).unwrap()["records"][0]["mentions"]
+            [0]["id"]
+            .clone();
+    let id = Uuid::new_v4().to_string();
+    send(
+        "wiki-edit",
+        json!({"pages":[{"id":id,"title":"機材","version":0,"sections":[
+        {"version":0,"markdown":"構成","sources":[{"id":a["id"],"version":1}],"entities":[x]}]}]}),
+    );
+    let read = || cli(&dir, &["wiki-review", &id], None).unwrap()["review"]["items"].clone();
+    let defer = || {
+        let item = candidate(&read()[0], "deferred", "identity");
+        send("wiki-review", json!({"id":id,"version":1,"items":[item]}));
+    };
+    let merge =
+        |v: i64| edit(json!({"op":"merge","id":y,"into":x,"version":v,"reason":"同一と判断"}));
+    merge(1);
+    defer();
+    edit(json!({"op":"unmerge","id":y,"version":2,"reason":"同定を解除"}));
+    assert_eq!(read(), json!([]));
+    merge(3);
+    assert_eq!(read()[0]["id"], b["id"]);
+    assert!(read()[0].get("previous").is_none());
+    defer();
+    edit(json!({"op":"unassign","mention_id":mention,"version":1}));
+    assert_eq!(read(), json!([]));
+    edit(json!({"op":"assign","mention_id":mention,"version":2,"entity_id":x}));
+    assert_eq!(read()[0]["id"], b["id"]);
+    assert!(read()[0].get("previous").is_none());
+}
+
+#[test]
+fn editorial_only_documents_of_visible_sections_invalidate_page_decisions() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let send = |cmd: &str, v: Value| cli(&dir, &[cmd], Some(&v)).unwrap();
+    let read = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let file = dir.join("sources/old.md");
+    std::fs::write(&file, "台帳").unwrap();
+    let doc = read(&["source-register", "old.md"]);
+    let entity = send("entity-edit", json!({"op":"create","name":"機材"}))["id"].clone();
+    let add = |text: &str, has_doc: bool, has_entity: bool| {
+        let mut input = record();
+        input["fact"]["text"] = json!(text);
+        if has_doc {
+            input["fact"]["source"]["document"] = json!({"id":doc["id"],"version":1});
+        }
+        if has_entity {
+            input["entity_ids"] = json!([entity]);
+        }
+        send("record", input)["id"].clone()
+    };
+    let a = add("構成", false, true);
+    let old = add("撤回予定", true, false);
+    let current = add("有効な台帳記載", true, false);
+    let extra = add("付属品価格", false, true);
+    let [partial, shared] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+    let section = |source: &Value| json!({"version":0,"markdown":"台帳の説明","sources":[{"id":source,"version":1}]});
+    let main = json!({"version":0,"markdown":"機材の構成","entities":[entity],"sources":[{"id":a,"version":1}]});
+    send(
+        "wiki-edit",
+        json!({"pages":[
+        {"id":partial,"version":0,"title":"構成","sections":[main,section(&old)]},
+        {"id":shared,"version":0,"title":"構成と台帳","sections":[main,section(&old),section(&current)]}]}),
+    );
+    let review = |id: &str| read(&["wiki-review", id]);
+    let exclude = |id: &str| {
+        let item = candidate(&review(id)["review"]["items"][0], "excluded", "no_impact");
+        assert_eq!(item["id"], extra);
+        send("wiki-review", json!({"id":id,"version":1,"items":[item]}));
+    };
+    exclude(&partial);
+    send(
+        "correct",
+        json!({"request_id":Uuid::new_v4(),"id":old,"version":1,"reason":"誤記",
+        "revision":{"retract":{"source":{"kind":"statement","reference":"確認"}}}}),
+    );
+    assert_eq!(review(&partial)["review"]["counts"]["unreviewed"], 1);
+    exclude(&partial);
+    exclude(&shared);
+    let before = review(&partial);
+    assert_eq!(before["content_state"], "partial");
+    let batch = changes(&dir);
+    std::fs::write(&file, "新版").unwrap();
+    read(&["source-register", "old.md"]);
+    assert_eq!(review(&partial), before);
+    assert_eq!(review(&shared)["review"]["counts"]["unreviewed"], 1);
+    exclude(&shared);
+    read(&["source-finish", doc["id"].as_str().unwrap(), "2"]);
+    assert_eq!(review(&partial), before);
+    assert_eq!(review(&shared)["review"]["counts"]["unreviewed"], 1);
+    exclude(&shared);
+    assert_eq!(
+        finish_changes(&dir, &batch).unwrap()["last_dream"],
+        batch["through"]
+    );
 }

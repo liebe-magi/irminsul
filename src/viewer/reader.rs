@@ -49,15 +49,59 @@ pub(super) fn caption(s: &Value) -> String {
 }
 
 fn status(page: &Value) -> Markup {
-    let label = match text(&page["state"]) {
+    let label = match text(&page["content_state"]) {
         "stale" => "失効",
-        "partial" if !items(&page["invalidated"]).is_empty() => "一部失効",
-        "partial" if !items(&page["unreflected"]).is_empty() => "未反映あり",
-        "partial" => "要確認",
+        "partial" => "一部失効",
         "pending_review" => "新版未確認",
         _ => "",
     };
-    html! { @if !label.is_empty(){small.alert {(label)}} }
+    html! {
+        @if !label.is_empty(){small.alert {(label)}}
+        @if page["editorial"]["result"]=="revise" { small.alert {"要改稿"} }
+        @for (key, name) in [("needs_update","要更新"),("deferred","保留"),("unreviewed","未確認")] {
+            @if let Some(n) = page["review"]["counts"][key].as_u64().filter(|n| *n>0) {
+                small.alert {(name)" "(n)"件"}
+            }
+        }
+        @for (key, name) in [("needs_update","前回要更新"),("deferred","前回保留")] {
+            @if let Some(n) = page["review"]["previous_counts"][key].as_u64().filter(|n| *n>0) {
+                small.alert {"未確認のうち "(name)" "(n)"件"}
+            }
+        }
+    }
+}
+
+fn related(page: &Value) -> Markup {
+    let records = items(&page["unreflected"]);
+    let decisions = items(&page["review"]["items"]);
+    html! {
+        @if records.len()!=decisions.len() {
+            details {summary {"関連記録 · 確認状況不明"}
+                @for r in records {(record(r))}
+            }
+        } @else if !records.is_empty() {
+            h2 {"関連記録"}
+            @for (key,label) in [("needs_update","要更新"),("previous","前回の判断を再確認"),
+                ("deferred","保留"),("unreviewed","未確認"),
+                ("other_question","見送り · 別の問い"),("no_impact","見送り · 影響なし")] {
+                @let group=records.iter().zip(decisions).filter(|(_,d)|{
+                    if d["decision"]=="excluded" {d["reason"]==key}
+                    else if !d["previous"].is_null(){key=="previous"}
+                    else {d["decision"]==key}
+                }).collect::<Vec<_>>();
+                @if !group.is_empty(){
+                    details open[key=="needs_update" || key=="previous"] {
+                        summary {(label)" · "(group.len())}
+                        @for (r,d) in group {
+                            @if d["previous"]=="needs_update" {small.alert {"前回要更新"}}
+                            @if d["previous"]=="deferred" {small.alert {"前回保留"}}
+                            (record(r))
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn page_list(pages: &[Value]) -> Markup {
@@ -215,6 +259,16 @@ pub(super) fn article(
                 article {
                     .menu {a href={"/graph/page/"(page_id)} {"✧ グラフを開く"} (status(page))}
                     h1 {(heading)}
+                    @if page["content_state"]=="current" {small {"根拠は有効　"}}
+                    @if !page["content_state"].is_null() {
+                        @if page["editorial"].is_null() {small {"この版は未点検"}}
+                        @else {
+                            @let at = text(&page["editorial"]["at"]);
+                            small {"第"(page["version"])"版を点検 · "
+                                time datetime=(at) {(at.get(..10).unwrap_or(at))" UTC"}
+                            }
+                        }
+                    }
                     @for s in sections {
                         @let id=text(&s["id"]);
                         section id={"section-"(id)} {
@@ -232,11 +286,7 @@ pub(super) fn article(
                         h2 {"確認事項"}
                         @for q in items(&page["questions"]) {p {(text(q))}}
                     }
-                    @if !items(&page["unreflected"]).is_empty(){
-                        details {summary {"未反映の記録 · "(items(&page["unreflected"]).len())}
-                            @for r in items(&page["unreflected"]) {(record(r))}
-                        }
-                    }
+                    (related(page))
                     @for (field,label) in [("links","関連ページ"),("backlinks","リンク元")] {
                         @if !items(&page[field]).is_empty(){
                             h2 {(label)}

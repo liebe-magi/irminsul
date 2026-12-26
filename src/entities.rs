@@ -1,4 +1,5 @@
 //! 対象の同定は記録本体と別に版管理する。統合は検索時の解決だけに作用する。
+use crate::articles::editorial;
 use crate::store::{Error, Result, check, normalize, timestamp};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -99,6 +100,13 @@ fn alias_add(db: &Connection, id: &str, alias: &str) -> Result<()> {
 
 pub fn edit(db: &mut Connection, actor: &str, edit: Edit) -> Result<Value> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let scope = match &edit {
+        Edit::Assign { mention_id, .. } | Edit::Unassign { mention_id, .. } => {
+            editorial::DecisionScope::capture(&tx, Some(*mention_id))?
+        }
+        Edit::Unmerge { .. } => editorial::DecisionScope::capture(&tx, None)?,
+        _ => None,
+    };
     let result = match edit {
         Edit::Assign { version, .. } | Edit::Unassign { version, .. } if version < 1 => {
             return Err(Error::Invalid);
@@ -157,6 +165,9 @@ pub fn edit(db: &mut Connection, actor: &str, edit: Edit) -> Result<Value> {
             result
         }
     };
+    if let Some(scope) = scope {
+        scope.clear_departed(&tx, actor)?;
+    }
     tx.commit()?;
     Ok(result)
 }

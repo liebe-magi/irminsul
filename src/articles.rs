@@ -1,4 +1,5 @@
 //! 公開済みの版だけで依存グラフを組む。閲覧用リンクは証拠の探索に使わない。
+pub mod editorial;
 use crate::store::{
     Error, Result, check, check_wiki_not_forgotten, normalize, pending_sources, read_records,
     timestamp,
@@ -253,19 +254,22 @@ pub(crate) fn legacy(db: &Connection, topic: &str) -> Result<()> {
         links: vec![],
         redirects: vec![],
     };
-    save(
-        db,
-        &Head {
-            stored: Stored {
-                page,
-                pins: BTreeMap::from([(sid, pins)]),
-            },
-            topic: Some(topic.to_owned()),
-            legacy: true,
-            actor,
-            at,
+    let h = Head {
+        stored: Stored {
+            page,
+            pins: BTreeMap::from([(sid, pins)]),
         },
-    )
+        topic: Some(topic.to_owned()),
+        legacy: true,
+        actor,
+        at,
+    };
+    save(db, &h)?;
+    if version > 1 && db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? >= 12 {
+        let cited = h.stored.pins[&sid].memories.iter().map(|c| c.id).collect();
+        delete_decisions(db, id, &obsolete_decisions(db, &h, &cited, &h.at)?)?;
+    }
+    Ok(())
 }
 
 fn unique<T: Ord>(items: &[T]) -> bool {
@@ -369,7 +373,7 @@ fn pin(db: &Connection, s: &Section, prior: &BTreeMap<Uuid, Pins>) -> Result<Pin
     Ok(pins)
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize)]
 struct Review {
     invalid: Vec<Value>,
     pending: Vec<Value>,
@@ -622,6 +626,10 @@ pub fn edit(db: &mut Connection, actor: &str, batch: Batch) -> Result<Value> {
     for id in touched {
         let h = &books[&id];
         save(&tx, h)?;
+        if h.stored.page.version > 1 {
+            let cited = visible_citations(h, &reviews);
+            delete_decisions(&tx, id, &obsolete_decisions(&tx, h, &cited, &now)?)?;
+        }
         saved.push(json!({"id":id,"version":h.stored.page.version,
             "sections":h.stored.page.sections.iter().map(|s|Citation{id:s.id,version:s.version}).collect::<Vec<_>>() }));
     }
@@ -643,31 +651,96 @@ pub fn history(db: &Connection, id: Uuid) -> Result<Value> {
     Ok(json!({"editions":entries}))
 }
 
+// 公開時の判断の引き継ぎと、通常照会・日次完了時の候補判定を揃える。
+const CANDIDATE_FILTER: &str = "
+    (topic=?1 OR chain_id IN (SELECT chain_id FROM memories WHERE id IN (SELECT value FROM json_each(?5)))
+     OR id IN (SELECT m.memory_id FROM current_mentions m JOIN entity_roots r ON r.id=m.entity_id
+       WHERE r.root IN (SELECT root FROM entity_roots WHERE id IN (SELECT value FROM json_each(?2)))))
+    AND NOT withdrawn AND (valid_from IS NULL OR valid_from<=?3)
+    AND (valid_until IS NULL OR ?3<valid_until)
+    AND id NOT IN (SELECT value FROM json_each(?4))";
+
+fn referenced(head: &Head) -> BTreeSet<Uuid> {
+    head.stored
+        .pins
+        .values()
+        .flat_map(|p| p.memories.iter().map(|c| c.id))
+        .collect()
+}
+
+fn visible_citations(h: &Head, reviews: &BTreeMap<Uuid, Review>) -> BTreeSet<Uuid> {
+    h.stored
+        .pins
+        .iter()
+        .filter(|(sid, _)| reviews[sid].invalid.is_empty())
+        .flat_map(|(_, pins)| pins.memories.iter().map(|c| c.id))
+        .collect()
+}
+
+fn obsolete_decisions(
+    db: &Connection,
+    h: &Head,
+    cited: &BTreeSet<Uuid>,
+    now: &str,
+) -> Result<Vec<String>> {
+    let page = &h.stored.page;
+    let entities: BTreeSet<_> = page.sections.iter().flat_map(|s| &s.entities).collect();
+    // 目次・転送に変えたときは旧トピックに記録が残っていても判断を引き継がない。
+    let topic = h.topic.as_ref().filter(|_| !page.sections.is_empty());
+    let mut stmt = db.prepare_cached(&format!(
+        "SELECT memory_id FROM article_decisions WHERE page_id=?6 AND decision<>'unreviewed'
+         AND memory_id NOT IN (SELECT id FROM memories WHERE {CANDIDATE_FILTER}) ORDER BY memory_id"
+    ))?;
+    Ok(stmt
+        .query_map(
+            params![
+                topic,
+                serde_json::to_string(&entities)?,
+                now,
+                serde_json::to_string(cited)?,
+                serde_json::to_string(&referenced(h))?,
+                page.id.to_string()
+            ],
+            |r| r.get(0),
+        )?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn delete_decisions(db: &Connection, page: Uuid, obsolete: &[String]) -> Result<()> {
+    if !obsolete.is_empty() {
+        db.execute(
+            "DELETE FROM article_decisions WHERE page_id=?1
+             AND memory_id IN (SELECT value FROM json_each(?2))",
+            params![page.to_string(), serde_json::to_string(obsolete)?],
+        )?;
+    }
+    Ok(())
+}
+
 fn unreflected(
     db: &Connection,
     head: &Head,
     entities: &BTreeSet<Uuid>,
     cited: &BTreeSet<Uuid>,
     now: &str,
+    mode: ReviewMode,
 ) -> Result<Vec<Value>> {
-    let referenced: BTreeSet<_> = head
-        .stored
-        .pins
-        .values()
-        .flat_map(|p| p.memories.iter().map(|c| c.id))
-        .collect();
+    let referenced = referenced(head);
     if head.topic.is_none() && referenced.is_empty() {
         return Ok(vec![]);
     }
-    let mut stmt = db.prepare_cached(
+    let range = match mode {
+        ReviewMode::Daily { after, through } => Some((after, through)),
+        _ => None,
+    };
+    let mut stmt = db.prepare_cached(&format!(
         "SELECT id,topic,fact,valid_from,valid_until,recorded_at,recorded_by,version,
                 withdrawn,previous_id,revisions FROM memories
-         WHERE (topic=?1 OR chain_id IN (SELECT chain_id FROM memories WHERE id IN (SELECT value FROM json_each(?5)))
-            OR id IN (SELECT m.memory_id FROM current_mentions m JOIN entity_roots r ON r.id=m.entity_id
-            WHERE r.root IN (SELECT root FROM entity_roots WHERE id IN (SELECT value FROM json_each(?2)))))
-         AND NOT withdrawn AND (valid_from IS NULL OR valid_from<=?3)
-         AND (valid_until IS NULL OR ?3<valid_until)
-         AND id NOT IN (SELECT value FROM json_each(?4)) ORDER BY recorded_at,rowid")?;
+         WHERE {CANDIDATE_FILTER}
+         AND (?6 IS NULL OR (id,version) IN
+             (SELECT memory_id,version FROM dream_changes WHERE seq>?6 AND seq<=?7))
+         ORDER BY recorded_at,rowid"
+    ))?;
     read_records(
         db,
         stmt.query(params![
@@ -675,7 +748,9 @@ fn unreflected(
             serde_json::to_string(entities)?,
             now,
             serde_json::to_string(cited)?,
-            serde_json::to_string(&referenced)?
+            serde_json::to_string(&referenced)?,
+            range.map(|r| r.0),
+            range.map(|r| r.1)
         ])?,
         now,
         false,
@@ -703,15 +778,17 @@ fn candidates(db: &Connection, key: &str, exact: bool, records: &[Value]) -> Res
             }
         }
     }
-    let (predicate, needle) = if exact {
-        ("0", String::new())
-    } else if key.chars().count() < 3 {
-        ("instr(searchable,?2)>0", key.to_owned())
-    } else {
-        (
+    books_for_keys(db, keys, (!exact).then_some(key))
+}
+
+fn books_for_keys(db: &Connection, keys: impl Serialize, search: Option<&str>) -> Result<Library> {
+    let (predicate, needle) = match search {
+        None => ("0", String::new()),
+        Some(key) if key.chars().count() < 3 => ("instr(searchable,?2)>0", key.to_owned()),
+        Some(key) => (
             "rowid IN (SELECT rowid FROM article_fts WHERE article_fts MATCH ?2)",
             format!("\"{}\"", key.replace('"', "\"\"")),
-        )
+        ),
     };
     let mut stmt = db.prepare_cached(&format!(
       "WITH RECURSIVE keys(k) AS (SELECT value FROM json_each(?1)),
@@ -721,8 +798,9 @@ fn candidates(db: &Connection, key: &str, exact: bool, records: &[Value]) -> Res
        ),
        needed(id) AS (
         SELECT id FROM matched
-        UNION SELECT j.value FROM article_heads JOIN article_editions USING(id,version),
-            json_each(body,'$.page.redirects') j WHERE article_heads.id IN matched
+        UNION SELECT j.value FROM needed n JOIN article_heads h ON h.id=n.id
+            JOIN article_editions e ON e.id=h.id AND e.version=h.version,
+            json_each(e.body,'$.page.redirects') j
         UNION SELECT b.page_id FROM needed n JOIN article_keys a ON a.page_id=n.id AND a.kind='needs'
             JOIN article_keys b ON b.kind='section' AND b.target=a.target
        )
@@ -736,7 +814,19 @@ pub(crate) fn render(
     now: &str,
     query: Option<(&str, bool, &[Value])>,
 ) -> Result<Vec<Value>> {
-    render_pages(db, now, query, None)
+    render_pages(db, now, query, None, ReviewMode::Read)
+}
+
+#[derive(Clone, Copy)]
+enum ReviewMode {
+    Read,
+    Tokens,
+    Daily { after: i64, through: i64 },
+}
+
+pub(crate) fn check_daily(db: &Connection, now: &str, after: i64, through: i64) -> Result<()> {
+    render_pages(db, now, None, None, ReviewMode::Daily { after, through })?;
+    Ok(())
 }
 
 // ビューアも通常照会と同じ失効判定を通す。旧形式のページも UUID で開けるようにする。
@@ -752,9 +842,15 @@ pub fn view(db: &Connection, now: &str, view: View<'_>) -> Result<Vec<Value>> {
     if let View::Search(term) = view {
         let key = normalize(term);
         check(&key)?;
-        return render_pages(db, now, Some((&key, false, &[])), Some(view));
+        return render_pages(
+            db,
+            now,
+            Some((&key, false, &[])),
+            Some(view),
+            ReviewMode::Read,
+        );
     }
-    render_pages(db, now, None, Some(view))
+    render_pages(db, now, None, Some(view), ReviewMode::Read)
 }
 
 fn render_pages(
@@ -762,6 +858,7 @@ fn render_pages(
     now: &str,
     query: Option<(&str, bool, &[Value])>,
     view: Option<View<'_>>,
+    mode: ReviewMode,
 ) -> Result<Vec<Value>> {
     let books = match query {
         Some((key, exact, records)) => candidates(db, key, exact, records)?,
@@ -876,18 +973,28 @@ fn render_pages(
         }
         let extra = match view {
             Some(View::Graph) => vec![],
-            _ => unreflected(db, h, &entities, &cited, now)?,
+            _ => unreflected(db, h, &entities, &cited, now, mode)?,
         };
-        let state = if !bad.is_empty() && text.is_empty() {
+        if matches!(mode, ReviewMode::Daily { .. }) {
+            if !extra.is_empty() && !sections.is_empty() {
+                editorial::annotate(db, h, &mut json!({}), &sections, &cited, &extra, mode)?;
+            }
+            continue;
+        }
+        let content_state = if !bad.is_empty() && text.is_empty() {
             "stale"
         } else if !bad.is_empty() {
             "partial"
         } else if !pending.is_empty() {
             "pending_review"
-        } else if !extra.is_empty() {
-            "partial"
         } else {
             "current"
+        };
+        // 既存クライアントには未引用を含む従来の集計を返す。
+        let state = if content_state == "current" && !extra.is_empty() {
+            "partial"
+        } else {
+            content_state
         };
         let mut out = json!({"topic":h.topic,"title":title,"state":state});
         if !pending.is_empty() {
@@ -911,6 +1018,15 @@ fn render_pages(
                     .collect::<rusqlite::Result<Vec<_>>>()?
             );
         }
+        if !sections.is_empty() {
+            out["content_state"] = json!(content_state);
+            if !matches!(view, Some(View::Graph)) {
+                editorial::annotate(db, h, &mut out, &sections, &cited, &extra, mode)?;
+                if query.is_none() && !matches!(view, Some(View::Page(_))) {
+                    out["review"].as_object_mut().unwrap().remove("items");
+                }
+            }
+        }
         if query.is_some() || matches!(view, Some(View::Page(_) | View::Graph)) {
             out["sections"] = json!(sections);
             out["unreflected"] = json!(extra);
@@ -927,7 +1043,7 @@ fn render_pages(
         }
         pages.push(out);
     }
-    if query.is_none() && view.is_none() {
+    if query.is_none() && view.is_none() && matches!(mode, ReviewMode::Read) {
         let mut stmt = db.prepare(
             "SELECT DISTINCT topic FROM memories WHERE topic<>'' AND NOT withdrawn
             AND (valid_from IS NULL OR valid_from<=?1) AND (valid_until IS NULL OR valid_until>?1)
@@ -1067,9 +1183,28 @@ pub(crate) fn forget(
                     block(q)?;
                 }
             }
-            page.sections.retain(|s| !bad.contains(&s.id));
-            edition.pins.retain(|id, _| !bad.contains(id));
-            page.title.clear();
+        }
+        page.sections.retain(|s| !bad.contains(&s.id));
+        edition.pins.retain(|id, _| !bad.contains(id));
+        page.title.clear();
+        // 一部の節だけを忘却すると、残るページから別の記録の採否が外れることもある。
+        if current && !removed.contains(&page.id) && !bad.is_empty() {
+            let mut revised = books[&page.id].clone();
+            revised.stored = edition.clone();
+            let now = apply
+                .map(|(_, now, _)| now.to_owned())
+                .unwrap_or_else(|| timestamp(Utc::now()));
+            let mut obsolete = obsolete_decisions(db, &revised, &BTreeSet::new(), &now)?;
+            // 忘却対象自体の採否は下の外部キーによる削除とまとめて報告する。
+            obsolete.retain(|memory| !ids.contains(memory));
+            if apply.is_some() {
+                delete_decisions(db, revised.stored.page.id, &obsolete)?;
+            }
+            for memory in obsolete {
+                affected.push(json!({"id":revised.stored.page.id,"removed_decision":memory}));
+            }
+        }
+        if apply.is_some() {
             editions.push((edition, current));
         }
     }
@@ -1092,6 +1227,33 @@ pub(crate) fn forget(
         if !links.is_empty() {
             affected.push(json!({"id":p.id,"version":p.version,"removed_links":links}));
         }
+    }
+    // 現行版の書き換え・廃止で点検結果も消える。旧版だけの削除では維持する。
+    let mut checked =
+        db.prepare("SELECT page_id,page_version FROM article_checks WHERE result<>'unreviewed'")?;
+    for result in checked.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+        let (page, version) = result?;
+        if let Some(entry) = affected
+            .iter_mut()
+            .find(|a| a["id"] == page && a["version"] == version)
+        {
+            entry["removed_check"] = json!(true);
+        }
+    }
+    // 採否は引用関係に現れない。外部キーで消える行も事前表示に含める。
+    let mut decisions = db.prepare(
+        "SELECT page_id,memory_id FROM article_decisions
+         WHERE decision<>'unreviewed' AND (memory_id IN (SELECT value FROM json_each(?1))
+            OR page_id IN (SELECT value FROM json_each(?2))) ORDER BY page_id,memory_id",
+    )?;
+    for row in decisions.query_map(
+        params![
+            serde_json::to_string(ids)?,
+            serde_json::to_string(&removed)?
+        ],
+        |r| Ok(json!({"id":r.get::<_,String>(0)?,"removed_decision":r.get::<_,String>(1)?})),
+    )? {
+        affected.push(row?);
     }
     if let Some((_, now, actor)) = apply {
         for (mut edition, current) in editions {

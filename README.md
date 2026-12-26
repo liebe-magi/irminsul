@@ -8,7 +8,7 @@
 
 Irminsul is a persistent source of truth shared across multiple AI agents and clients (Codex, Claude Code, Antigravity, T3 Code, etc.) for a single user. Implemented in Rust and SQLite, it runs locally as an **MCP server** and **CLI**.
 
-> **Status**: v0.4.0 (schema v11). Ready for local personal use (remote exposure and automatic conversation ingestion are not yet in scope). Dual-licensed under `MIT OR Apache-2.0`.
+> **Status**: v0.4.0 (schema v12). Ready for local personal use (remote exposure and automatic conversation ingestion are not yet in scope). Dual-licensed under `MIT OR Apache-2.0`.
 >
 > **Language note**: Design documents (`docs/`), bundled Skills, and generated workspace templates are currently written in Japanese. Modern LLMs handle them directly; English localization is left for future work.
 
@@ -205,10 +205,11 @@ Omit `--dir <data-directory>` to operate on the current working directory.
 | `irminsul record` / `correct` | Read one MCP-format JSON payload from stdin and apply it |
 | `irminsul dream-review structure` / `irminsul dream-review reflection` | Inspect links, duplicates and open questions or revisit evidence across time. Each review resumes independently. |
 | `irminsul finish-review <mode> <token>` | Confirm the reviewed batch after checking the results and recording the decisions |
-| `irminsul changes --since-last-dream` / `finish-dream <after> <through> <token>` | Fetch unreviewed changes since the last Dreaming run and advance the watermark |
+| `irminsul changes --since-last-dream` / `finish-dream <after> <through> <token>` | Fetch changes since the last Dreaming run. Advance the watermark once no Wiki candidates in the batch are unreviewed or require an update. |
 | `irminsul dream-lock [--ttl <s> \| --renew <token>]` / `dream-unlock` | Acquire, extend, or release the cooperative Dreaming lock |
 | `irminsul source-register` / `source-index` / `source-read` / `source-finish` | Register, verify, read, and mark reviewed Markdown editions under `sources/` |
 | `irminsul wiki-edit` / `wiki-history <page-id>` | Publish [linked pages and versioned sections](docs/runtime.md#wiki-と未反映の記憶) in one batch or review local edits. Use `inspect` with a page or section UUID to follow links and backlinks. |
+| `irminsul wiki-review <page-id>` / `wiki-review` | Read [editorial decisions](docs/wiki-review.md) and tokens, or submit JSON on stdin. Page checks and per-record decisions leave published text unchanged. |
 | `irminsul wiki-index` / `wiki-publish` / `wiki-unpublish` | List, publish (JSON via stdin), or unpublish grounded Wiki pages |
 | `irminsul wiki-serve --login <tailscale-login>` | Browse the read-only [graph and Wiki](docs/wiki-viewer.md) through Tailscale Serve. Set the Wiki home page with `--home <page-uuid>`. |
 | `irminsul relation-kinds` / `relation-kind-edit` | Search and maintain the [relation vocabulary](docs/relation-vocabulary.md). Use `dream-review vocabulary` to review changes and examples. |
