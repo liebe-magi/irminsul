@@ -38,6 +38,10 @@ impl Client {
             instructions.contains("自律的に記録") && instructions.contains("短く報告"),
             "MCP instructions must guide proactive accumulation and short reporting: {instructions}"
         );
+        assert!(
+            instructions.contains("他者の情報") && instructions.contains("情報の扱い"),
+            "MCP instructions must point to the user's policy on other people: {instructions}"
+        );
         client.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
         client
     }
