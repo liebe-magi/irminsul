@@ -1,38 +1,69 @@
 use super::*;
+use irminsul::headings;
 use maud::PreEscaped;
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, HeadingLevel, Tag, TagEnd};
 
-fn markdown(input: &str) -> Markup {
-    let events = Parser::new_ext(
-        input,
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
-    )
-    .filter_map(|event| match event {
-        Event::Html(raw) | Event::InlineHtml(raw) => Some(Event::Text(raw)),
-        Event::Start(Tag::Image { .. }) | Event::End(TagEnd::Image) => None,
-        Event::Start(Tag::Link {
-            link_type,
-            dest_url,
-            title,
-            id,
-        }) => {
-            let safe = dest_url.starts_with("https://")
-                || dest_url.starts_with("http://")
-                || dest_url.starts_with('#')
-                || dest_url.starts_with("/wiki/")
-                || dest_url.starts_with("/sections/");
-            Some(Event::Start(Tag::Link {
+fn markdown(input: &str, title: &str) -> Markup {
+    let parsed = headings::parse(input);
+    let skip = headings::duplicate(title, &parsed);
+    let events = parsed
+        .into_iter()
+        .skip(skip)
+        .filter_map(|event| match event {
+            Event::Start(Tag::Heading {
+                level: HeadingLevel::H1,
+                id,
+                classes,
+                attrs,
+            }) => Some(Event::Start(Tag::Heading {
+                level: HeadingLevel::H2,
+                id,
+                classes,
+                attrs,
+            })),
+            Event::End(TagEnd::Heading(HeadingLevel::H1)) => {
+                Some(Event::End(TagEnd::Heading(HeadingLevel::H2)))
+            }
+            Event::Html(raw) | Event::InlineHtml(raw) => Some(Event::Text(raw)),
+            Event::Start(Tag::Image { .. }) | Event::End(TagEnd::Image) => None,
+            Event::Start(Tag::Link {
                 link_type,
-                dest_url: if safe { dest_url } else { "#".into() },
+                dest_url,
                 title,
                 id,
-            }))
-        }
-        other => Some(other),
-    });
+            }) => {
+                let safe = dest_url.starts_with("https://")
+                    || dest_url.starts_with("http://")
+                    || dest_url.starts_with('#')
+                    || dest_url.starts_with("/wiki/")
+                    || dest_url.starts_with("/sections/");
+                Some(Event::Start(Tag::Link {
+                    link_type,
+                    dest_url: if safe { dest_url } else { "#".into() },
+                    title,
+                    id,
+                }))
+            }
+            other => Some(other),
+        });
     let mut out = String::new();
     pulldown_cmark::html::push_html(&mut out, events);
     PreEscaped(out)
+}
+
+fn toc(s: &Value, first_title: Option<&str>) -> String {
+    let Some(source) = s["markdown"].as_str() else {
+        return caption(s);
+    };
+    let events = headings::parse(source);
+    let skip = first_title.map_or(0, |t| headings::duplicate(t, &events));
+    if let Some((_, heading)) = headings::leading(&events[skip..]) {
+        heading.chars().take(46).collect()
+    } else if first_title.is_some() {
+        "概要".into()
+    } else {
+        caption(s)
+    }
 }
 
 pub(super) fn caption(s: &Value) -> String {
@@ -249,8 +280,8 @@ pub(super) fn article(
                     @if !sections.is_empty(){
                         details.index {
                             summary {"このページの目次"}
-                            @for s in sections {
-                                a.row href={"#section-"(text(&s["id"]))} {(caption(s))}
+                            @for (index,s) in sections.iter().enumerate() {
+                                a.row href={"#section-"(text(&s["id"]))} {(toc(s, (index == 0).then(|| text(&page["title"]))))}
                             }
                         }
                     }
@@ -269,13 +300,13 @@ pub(super) fn article(
                             }
                         }
                     }
-                    @for s in sections {
+                    @for (index,s) in sections.iter().enumerate() {
                         @let id=text(&s["id"]);
                         section id={"section-"(id)} {
                             @if s["state"]=="stale" { (invalid(s)) }
                             @else {
                                 @if s["historical"]==true {small {"過去の記録"}}
-                                .prose {(markdown(text(&s["markdown"])))}
+                                .prose {(markdown(text(&s["markdown"]), if index == 0 { text(&page["title"]) } else { "" }))}
                                 (updates(s))
                                 .menu { a href={"/sections/"(id)} {"節のリンク"} a href={"/graph/section/"(id)} {"✧ グラフを開く"} }
                                 (references(db,now,s)?)
@@ -299,4 +330,65 @@ pub(super) fn article(
             }
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn linked_title_keeps_its_destination_without_an_extra_h1() {
+        let link = "[測定手順](/wiki/123)";
+        assert!(headings::problem(&format!("## {link}"), Some("測定手順")).is_some());
+        for (title, source) in [
+            (link, format!("# {link}")),
+            ("測定手順", format!("## {link}")),
+        ] {
+            let html = markdown(&source, title).into_string();
+            assert_eq!(html.trim(), r#"<h2><a href="/wiki/123">測定手順</a></h2>"#);
+        }
+        assert!(
+            !markdown("# [測定手順](javascript:bad)", "測定手順")
+                .into_string()
+                .contains("javascript:")
+        );
+    }
+
+    #[test]
+    fn title_comparison_preserves_literal_numbers_and_comparison_signs() {
+        for (title, label) in [("1. 観測手順", "観測手順"), ("> 30 °C", "30 °C")] {
+            let section = format!("## {label}\n\n説明");
+            assert_eq!(headings::problem(&section, Some(title)), None);
+            assert!(markdown(&section, title).into_string().starts_with("<h2>"));
+            assert_eq!(toc(&json!({"markdown":section}), Some(title)), label);
+            assert!(headings::problem(&format!("## **{title}**"), Some(title)).is_some());
+        }
+        assert!(headings::problem("## 1. 観測手順", Some("1. **観測手順**")).is_some());
+    }
+
+    #[test]
+    fn repeated_first_heading_is_removed_without_hiding_examples_or_other_topics() {
+        let title = "試験機（`A`）";
+        for prefix in ["# 試験機（`A`）", "## **試験機（A）**", "試験機（A）\n==="] {
+            let input = format!(
+                "{prefix}\n\n説明。\n\n# 別の見出し\n\n> # 試験機（A）\n\n```text\n# 試験機\n```"
+            );
+            let html = markdown(&input, title).into_string();
+            assert!(html.starts_with("<p>説明。"), "{html}");
+            assert!(!html.contains("<h1"));
+            assert!(html.contains("<h2>別の見出し</h2>"));
+            assert!(html.contains("<h2>試験機（A）</h2>"));
+            assert!(html.contains("# 試験機\n</code>"));
+            assert_eq!(toc(&json!({"markdown":input}), Some(title)), "概要");
+        }
+        assert_eq!(markdown("# 観測所", "").into_string(), "<h2>観測所</h2>\n");
+        assert_eq!(toc(&json!({"markdown":"## 手順\n\n説明"}), None), "手順");
+        assert_eq!(toc(&json!({"state":"stale"}), Some(title)), "失効した節");
+        assert!(
+            markdown("## 観測所の機器", "観測所")
+                .into_string()
+                .contains("観測所の機器")
+        );
+    }
 }

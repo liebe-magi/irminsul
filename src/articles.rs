@@ -541,8 +541,26 @@ pub fn edit(db: &mut Connection, actor: &str, batch: Batch) -> Result<Value> {
             return Err(Error::Invalid);
         }
         page.version += 1;
-        for s in &mut page.sections {
+        for (index, s) in page.sections.iter_mut().enumerate() {
             check(&s.markdown)?;
+            // 互換記事を読むだけ、または別の節だけを直す場合には移行を強制しない。
+            let same_place = old
+                .get(&s.id)
+                .is_some_and(|(prior, _, legacy)| !legacy && prior == s)
+                && (index != 0
+                    || books.get(&page.id).is_some_and(|h| {
+                        h.stored.page.title == page.title
+                            && h.stored.page.sections.first() == Some(s)
+                    }));
+            if !same_place
+                && let Some(reason) =
+                    crate::headings::problem(&s.markdown, (index == 0).then_some(&page.title))
+            {
+                return Err(Error::WikiHeading {
+                    section: s.id,
+                    reason,
+                });
+            }
             for q in &s.questions {
                 check(q)?;
                 check_wiki_not_forgotten(&tx, "", q, "")?;
@@ -820,8 +838,14 @@ pub(crate) fn render(
 #[derive(Clone, Copy)]
 enum ReviewMode {
     Read,
+    Round,
     Tokens,
     Daily { after: i64, through: i64 },
+}
+
+/// 巡回候補にも通常の失効判定を適用し、本文と照合トークンは返さない。
+pub fn round_pages(db: &Connection, now: &str) -> Result<Vec<Value>> {
+    render_pages(db, now, None, Some(View::Index), ReviewMode::Round)
 }
 
 pub(crate) fn check_daily(db: &Connection, now: &str, after: i64, through: i64) -> Result<()> {
@@ -860,10 +884,25 @@ fn render_pages(
     view: Option<View<'_>>,
     mode: ReviewMode,
 ) -> Result<Vec<Value>> {
-    let books = match query {
+    let mut books = match query {
         Some((key, exact, records)) => candidates(db, key, exact, records)?,
         None => load(db)?,
     };
+    // 旧形式の保存題名には閉じ記号も含まれる。表示時だけ本文と同じ解釈に揃える。
+    if view.is_some() && matches!(mode, ReviewMode::Read) {
+        for head in books.values_mut().filter(|h| h.legacy) {
+            let page = &mut head.stored.page;
+            if page.title.ends_with('#')
+                && let Some(line) = page
+                    .sections
+                    .first()
+                    .and_then(|s| s.markdown.lines().next())
+                && let Some((_, label)) = crate::headings::leading(&crate::headings::parse(line))
+            {
+                page.title = label;
+            }
+        }
+    }
     let reviews = review(db, &books, now)?;
     // 転送元からも、失効した節を含むページの見出しは公開しない。
     let visible_title = |id: &Uuid| {
@@ -1022,7 +1061,17 @@ fn render_pages(
             out["content_state"] = json!(content_state);
             if !matches!(view, Some(View::Graph)) {
                 editorial::annotate(db, h, &mut out, &sections, &cited, &extra, mode)?;
-                if query.is_none() && !matches!(view, Some(View::Page(_))) {
+                if matches!(mode, ReviewMode::Round) {
+                    out["heading_problem"] = json!(sections.iter().enumerate().any(|(i, s)| {
+                        s["markdown"].as_str().is_some_and(|md| {
+                            crate::headings::problem(
+                                md,
+                                title.filter(|_| i == 0).map(String::as_str),
+                            )
+                            .is_some()
+                        })
+                    }));
+                } else if query.is_none() && !matches!(view, Some(View::Page(_))) {
                     out["review"].as_object_mut().unwrap().remove("items");
                 }
             }

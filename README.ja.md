@@ -209,6 +209,7 @@ irminsul remote search 'カメラ'
 | `irminsul inspect <key>` / `search <query>` | 記録・Wiki・履歴（`--history`）・時点（`--at <RFC3339>`）を照会する |
 | `irminsul record` / `correct` | MCP と同じ JSON 引数を標準入力から読み込み、記録・訂正する |
 | `irminsul dream-review structure` / `irminsul dream-review reflection` | 変更がないときも[構造点検と長期考察](docs/runtime.md#構造点検と長期考察)を個別に再開する |
+| `irminsul dream-round <種類>` / `irminsul finish-round` | [記事の巡回](docs/runtime.md#記事の巡回)で過去の記録・採否・記事全体を個別に点検する |
 | `irminsul finish-review <mode> <token>` | 結果と保留理由を記録してから確認範囲を確定する |
 | `irminsul changes --since-last-dream` / `finish-dream <after> <through> <token>` | 前回 Dreaming 以降の変更を取得し、範囲内の Wiki 候補に未確認・要更新がないことを確認して完了位置を進める |
 | `irminsul dream-lock [--ttl <s> \| --renew <token>]` / `dream-unlock` | Dreaming の任意協力ロックを取得・延長・解放する |

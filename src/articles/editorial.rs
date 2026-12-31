@@ -372,6 +372,20 @@ fn snapshot(db: &Connection, id: Uuid, now: &str) -> Result<Value> {
     Ok(page)
 }
 
+/// 記事の決まっていない巡回でも、採否と同じ基準で時点・言及・対象・資料を照合する。
+pub fn discovery_token(db: &Connection, id: Uuid, now: &str) -> Result<String> {
+    let record = crate::store::read_record(db, &id.to_string(), now)?;
+    item_context(db, "", &[], &record)
+}
+
+/// 同じ読取トランザクション内で、巡回にも記事点検と同じ変更検知を使う。
+pub fn check_token(db: &Connection, id: Uuid, now: &str) -> Result<String> {
+    snapshot(db, id, now)?["token"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or(Error::Schema)
+}
+
 pub fn inspect(db: &mut Connection, id: Uuid) -> Result<Value> {
     let tx = db.transaction()?;
     let mut result = snapshot(&tx, id, &timestamp(Utc::now()))?;

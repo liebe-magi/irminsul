@@ -330,6 +330,91 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
+    async fn legacy_article_has_one_title_and_keeps_its_original_section() {
+        let mut db = Connection::open_in_memory().unwrap();
+        store::migrate(&mut db).unwrap();
+        let record = json!({"request_id":Uuid::new_v4(),"topic":"observatory",
+            "fact":{"text":"観測所で測定","source":{"kind":"statement","reference":"確認"}}});
+        let id = store::record(&mut db, "editor", serde_json::from_value(record).unwrap()).unwrap()
+            ["id"]
+            .clone();
+        let source = "# 観測所の機器\n\n携帯機で現地の値を読む。\n\n## 集計\n\n据え置き機を使う。";
+        let old =
+            json!({"topic":"observatory","markdown":source,"sources":[{"id":id,"version":1}]});
+        irminsul::wiki::publish(&mut db, "editor", serde_json::from_value(old).unwrap()).unwrap();
+        let now = "2099-01-01T00:00:00.000000000Z";
+        let pages = articles::round_pages(&db, now).unwrap();
+        assert_eq!(pages[0]["heading_problem"], true);
+        let id = text(&pages[0]["id"]);
+        let response = render(&db, now, &format!("/wiki/{id}"), None, "").unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(html.matches("<h1").count(), 1);
+        assert!(html.contains("<h1>観測所の機器</h1>"));
+        assert!(html.contains(">概要</a>"));
+        assert!(html.contains("<h2>集計</h2>"));
+        let stored = articles::view(&db, now, View::Page(id)).unwrap();
+        assert_eq!(stored[0]["sections"][0]["markdown"], source);
+        assert_eq!(stored[0]["version"], 1);
+    }
+
+    #[tokio::test]
+    async fn closing_hashes_are_syntax_only_in_legacy_headings() {
+        let mut db = Connection::open_in_memory().unwrap();
+        store::migrate(&mut db).unwrap();
+        let now = "2099-01-01T00:00:00.000000000Z";
+        let record = json!({"request_id":Uuid::new_v4(),"topic":"lab",
+            "fact":{"text":"観測所で測定","source":{"kind":"statement","reference":"確認"}}});
+        let memory =
+            store::record(&mut db, "editor", serde_json::from_value(record).unwrap()).unwrap();
+        let sources = json!([{"id":memory["id"],"version":1}]);
+        for (raw, expected) in [
+            ("観測所の機器 #", "観測所の機器"),
+            ("C# ###", "C#"),
+            // 本文のパーサーはタブ直後の # を文字として残す。
+            ("C#\t###", "C# ###"),
+            ("C#", "C#"),
+        ] {
+            let source = format!("# {raw}\n\n観測所で測定する。");
+            let old = json!({"topic":"lab","markdown":source,"sources":sources});
+            irminsul::wiki::publish(&mut db, "editor", serde_json::from_value(old).unwrap())
+                .unwrap();
+            let index = articles::view(&db, now, View::Index).unwrap();
+            let id = text(&index[0]["id"]);
+            let response = render(&db, now, &format!("/wiki/{id}"), None, "").unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let html = std::str::from_utf8(&bytes).unwrap();
+            assert!(html.contains(&format!("<h1>{expected}</h1>")), "{raw}");
+            assert!(!html.contains(&format!("<h2>{expected}</h2>")));
+            assert!(html.contains(">概要</a>"));
+            assert!(html.contains("<p>観測所で測定する。</p>"));
+            assert_eq!(index[0]["title"], expected);
+            assert_eq!(articles::round_pages(&db, now).unwrap()[0]["title"], raw);
+            let history = articles::history(&db, id.parse().unwrap()).unwrap();
+            let page = &history["editions"].as_array().unwrap().last().unwrap()["page"];
+            assert_eq!(page["title"], raw);
+            assert_eq!(page["sections"][0]["markdown"], source);
+        }
+
+        let title = "観測所の機器 #";
+        let id = Uuid::new_v4();
+        let batch = json!({"pages":[{"id":id,"version":0,"title":title,"sections":[
+            {"version":0,"markdown":"## 観測所の機器\n\n測定する。","sources":sources}]}]});
+        articles::edit(&mut db, "editor", serde_json::from_value(batch).unwrap()).unwrap();
+        let response = render(&db, now, &format!("/wiki/{id}"), None, "").unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = std::str::from_utf8(&bytes).unwrap();
+        assert!(html.contains("<h1>観測所の機器 #</h1>"));
+        assert!(html.contains("<h2>観測所の機器</h2>"));
+    }
+
+    #[tokio::test]
     async fn redirect_choices_keep_order_and_hide_legacy_topic_only_when_stale() {
         let mut db = Connection::open_in_memory().unwrap();
         store::migrate(&mut db).unwrap();

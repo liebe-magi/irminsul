@@ -10,6 +10,8 @@ use std::{
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
+pub mod rounds;
+
 pub const DB: &str = "irminsul.sqlite3";
 const DREAM_LOCK: &str = "dreaming/lock.json";
 const MIN_LOCK_TTL_SECS: i64 = 1;

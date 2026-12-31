@@ -183,13 +183,7 @@ fn page_summary(db: &Connection, id: &str, now: &str) -> Result<Value, Error> {
 }
 
 fn record_summary(db: &Connection, id: &str, now: &str, structure: bool) -> Result<Value, Error> {
-    let mut stmt = db.prepare_cached(
-        "SELECT id,topic,fact,valid_from,valid_until,recorded_at,recorded_by,
-        version,withdrawn,previous_id FROM memories WHERE id=?1 AND NOT withdrawn",
-    )?;
-    let mut item = crate::store::read_records(db, stmt.query([id])?, now, false)?
-        .pop()
-        .ok_or(Error::Missing)?;
+    let mut item = crate::store::read_record(db, id, now)?;
     item["type"] = json!("record");
     let mut relations=db.prepare_cached("SELECT r.id,r.version,r.basis,r.state FROM latest_relations r
         JOIN relation_sources s USING(id,version) WHERE s.memory_id=?1 AND NOT r.retracted ORDER BY r.id")?;

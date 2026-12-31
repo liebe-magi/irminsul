@@ -17,6 +17,8 @@ pub enum Error {
     WikiRequiresCurrent,
     #[error("wiki_review_required: {page} {memory}")]
     WikiReviewRequired { page: Uuid, memory: Uuid },
+    #[error("invalid_wiki_heading: section {section}: {reason}")]
+    WikiHeading { section: Uuid, reason: &'static str },
     #[error("unknown_entity_id: {0}")]
     UnknownEntity(Uuid),
     #[error("duplicate_entity_id: {0}")]
@@ -1658,6 +1660,16 @@ pub(crate) fn pending_sources(
             "cited_version":row.get::<_,i64>(1)?, "latest_version":row.get::<_,i64>(2)?}));
     }
     Ok(updates)
+}
+
+pub(crate) fn read_record(db: &Connection, id: &str, now: &str) -> Result<Value> {
+    let mut stmt = db.prepare_cached(
+        "SELECT id,topic,fact,valid_from,valid_until,recorded_at,recorded_by,
+        version,withdrawn,previous_id FROM memories WHERE id=?1 AND NOT withdrawn",
+    )?;
+    read_records(db, stmt.query([id])?, now, false)?
+        .pop()
+        .ok_or(Error::Missing)
 }
 
 pub(crate) fn read_records(

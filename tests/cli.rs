@@ -4861,3 +4861,411 @@ fn editorial_only_documents_of_visible_sections_invalidate_page_decisions() {
         batch["through"]
     );
 }
+
+#[test]
+fn article_headings_are_checked_without_rewriting_legacy_content() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let rec = cli(&dir, &["record"], Some(&record())).unwrap();
+    let sources = json!([{"id":rec["id"],"version":1}]);
+    let legacy = json!({"topic":"camera-a","markdown":"# 撮影機材\n\n一覧。","sources":sources});
+    cli(&dir, &["wiki-publish"], Some(&legacy)).unwrap();
+    let inspect = || cli(&dir, &["inspect", "camera-a"], None).unwrap()["wiki"][0].clone();
+    let old = inspect();
+    let publish = |body: &str| {
+        cli(
+            &dir,
+            &["wiki-edit"],
+            Some(&json!({"pages":[{
+        "id":old["id"],"version":old["version"],"title":"機材の使い分け","sections":[{
+            "id":old["sections"][0]["id"],"version":old["sections"][0]["version"],
+            "markdown":body,"sources":sources}]}]})),
+        )
+    };
+    for bad in ["## **機材の使い分け**", "概要\n\n# 別題", "題名\n===="] {
+        let err = publish(bad).unwrap_err();
+        assert!(
+            err.contains("invalid_wiki_heading")
+                && err.contains(old["sections"][0]["id"].as_str().unwrap()),
+            "{err}"
+        );
+        assert_eq!(inspect(), old);
+    }
+    publish("屋外では白いカメラを使う。\n\n## 撮影例\n\n```\n# 機材の使い分け\n```").unwrap();
+    let current = inspect();
+    assert_eq!(current["id"], old["id"]);
+    assert_eq!(current["sections"][0]["id"], old["sections"][0]["id"]);
+    assert_eq!(current["version"], 2);
+}
+
+#[test]
+fn round_discovery_freezes_membership_retries_and_does_not_advance_daily_work() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let read = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let add = |n| {
+        let mut r = record();
+        r["fact"]["text"] = json!(format!("観測 {n}"));
+        cli(&dir, &["record"], Some(&r)).unwrap()["id"].clone()
+    };
+    let ids: Vec<_> = (0..13).map(add).collect();
+    assert_eq!(read(&["dream-round", "discover"])["items"], json!([]));
+    finish_changes(&dir, &changes(&dir)).unwrap();
+    let preview = read(&["dream-round", "discover"]);
+    let path = dir.join("dreaming/reports/round-discover.json");
+    assert!(!path.exists());
+    assert_eq!(preview["items"].as_array().unwrap().len(), 10);
+    assert!(cli(&dir, &["dream-round", "discover", "--start", "wrong"], None).is_err());
+    let lock = read(&["dream-lock"]);
+    let key = lock["token"].as_str().unwrap();
+    let start = || read(&["dream-round", "discover", "--start", key]);
+    let round = start();
+    assert_eq!(round["remaining"], 3);
+    assert_eq!(round["items"][0]["id"], ids[0]);
+    let state = std::fs::read_to_string(&path).unwrap();
+    assert!(!state.contains("観測"));
+    assert!(!state.contains(key));
+    let late = add(99);
+    assert_eq!(start()["token"], round["token"]);
+    let finish = |token: &Value, retry: Value| {
+        cli(
+            &dir,
+            &["finish-round", "discover", key],
+            Some(&json!({"token":token,"retry":retry})),
+        )
+    };
+    assert!(finish(&round["token"], json!([0])).is_err());
+    assert_eq!(finish(&round["token"], json!([2])).unwrap()["confirmed"], 9);
+    assert!(finish(&round["token"], json!([])).is_err());
+    assert_eq!(changes(&dir)["changes"][0]["id"], late);
+    finish_changes(&dir, &changes(&dir)).unwrap();
+    let second = start();
+    assert_eq!(second["items"].as_array().unwrap().len(), 4);
+    assert_eq!(second["items"][0]["id"], ids[1]);
+    assert!(
+        second["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["id"] != late)
+    );
+    assert_eq!(finish(&second["token"], json!([])).unwrap()["retry"], 0);
+    std::fs::write(&path, "{").unwrap();
+    assert_eq!(start()["rebuilt"], true);
+    read(&["dream-unlock", key]);
+    assert!(cli(&dir, &["dream-round", "discover", "--start", key], None).is_err());
+}
+
+#[test]
+fn page_round_checks_articles_before_records_and_retries_unchecked_editions() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let read = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let send = |cmd: &str, v: Value| cli(&dir, &[cmd], Some(&v)).unwrap();
+    let rec = send("record", record());
+    let pages:Vec<_>=(0..8).map(|n|json!({"id":Uuid::new_v4(),"version":0,"title":format!("説明{n}"),
+        "sections":[{"version":0,"markdown":format!("用途{n}"),"sources":[{"id":rec["id"],"version":1}]}]})).collect();
+    send("wiki-edit", json!({"pages":pages}));
+    let structure = read(&["dream-review", "structure"]);
+    let lock = read(&["dream-lock"]);
+    let key = lock["token"].as_str().unwrap();
+    let start = || read(&["dream-round", "pages", "--start", key]);
+    let finish = |v: &Value| {
+        cli(
+            &dir,
+            &["finish-round", "pages", key],
+            Some(&json!({"token":v["token"],"retry":[]})),
+        )
+    };
+    let first = start();
+    assert_eq!(first["remaining"], 6);
+    let check = |item: &Value| {
+        let r = read(&["wiki-review", item["id"].as_str().unwrap()]);
+        send(
+            "wiki-review",
+            json!({"id":r["id"],"version":r["version"],"editorial":{"result":"checked","token":r["token"]}}),
+        );
+    };
+    check(&first["items"][1]);
+    assert_eq!(finish(&first).unwrap_err(), "version_conflict");
+    assert_eq!(finish(&start()).unwrap()["retry"], 1);
+    let mut seen = std::collections::BTreeSet::new();
+    for (n, expect) in [3, 2, 2].into_iter().enumerate() {
+        let batch = start();
+        assert_eq!(batch["items"].as_array().unwrap().len(), expect);
+        if n == 0 {
+            assert_eq!(batch["items"][0]["id"], first["items"][0]["id"]);
+        }
+        for item in batch["items"].as_array().unwrap() {
+            assert!(seen.insert(item["id"].clone().to_string()));
+            check(item);
+        }
+        assert_eq!(finish(&start()).unwrap()["retry"], 0);
+    }
+    assert_eq!(seen.len(), 7);
+    assert_eq!(
+        read(&["dream-review", "structure"])["after"],
+        structure["after"]
+    );
+    assert_eq!(read(&["stats"])["last_dream"], 0);
+}
+
+#[test]
+fn decisions_round_alternates_pages_and_never_acknowledges_unreviewed_pairs() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let read = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let send = |cmd: &str, v: Value| cli(&dir, &[cmd], Some(&v)).unwrap();
+    let entity = send("entity-edit", json!({"op":"create","name":"観測所"}))["id"].clone();
+    let records: Vec<_> = (0..7)
+        .map(|i| {
+            let mut r = record();
+            r["entity_ids"] = json!([entity]);
+            r["fact"]["text"] = json!(format!("観測所の測定機器 {i}"));
+            send("record", r)["id"].clone()
+        })
+        .collect();
+    finish_changes(&dir, &changes(&dir)).unwrap();
+    let pages:Vec<_>=["用途","設備"].into_iter().map(|name|
+        json!({"id":Uuid::new_v4(),"version":0,"title":name,"sections":[{"version":0,"markdown":name,
+            "entities":[entity],"sources":[{"id":records[0],"version":1}]}]})).collect();
+    send("wiki-edit", json!({"pages":pages}));
+    let lock = read(&["dream-lock"]);
+    let key = lock["token"].as_str().unwrap();
+    let start = || read(&["dream-round", "decisions", "--start", key]);
+    let first = start();
+    let pairs = first["items"].as_array().unwrap();
+    assert_eq!(pairs.len(), 10);
+    for chunk in pairs.chunks_exact(2) {
+        assert_ne!(chunk[0]["id"], chunk[1]["id"]);
+        assert_eq!(chunk[0]["memory"], chunk[1]["memory"]);
+    }
+    let finish = |v: &Value| {
+        cli(
+            &dir,
+            &["finish-round", "decisions", key],
+            Some(&json!({"token":v["token"],"retry":[]})),
+        )
+    };
+    let exclude = |pair: &Value| {
+        let r = read(&["wiki-review", pair["id"].as_str().unwrap()]);
+        let item = r["review"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == pair["memory"])
+            .unwrap();
+        send(
+            "wiki-review",
+            json!({"id":r["id"],"version":r["version"],"items":[candidate(item,"excluded","other_question")]}),
+        );
+    };
+    for pair in pairs {
+        exclude(pair);
+    }
+    assert_eq!(finish(&first).unwrap_err(), "version_conflict");
+    let empty = start();
+    assert_eq!(empty["items"], json!([]));
+    assert_eq!(empty["removed"], 10);
+    assert_eq!(empty["remaining"], 2);
+    assert!(empty["token"].is_null());
+    let next = start();
+    assert_eq!(finish(&next).unwrap()["retried"], 2);
+    assert_eq!(start()["items"].as_array().unwrap().len(), 2);
+    assert_eq!(read(&["stats"])["pending_changes"], 0);
+}
+
+#[test]
+fn discovery_rechecks_assignments_and_entity_roots_before_confirming() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let read = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let edit = |v: Value| cli(&dir, &["entity-edit"], Some(&v)).unwrap();
+    let id = cli(&dir, &["record"], Some(&record())).unwrap()["id"].clone();
+    finish_changes(&dir, &changes(&dir)).unwrap();
+    let [a, b, c] = ["試験機", "試験機の正式名", "別の機器"]
+        .map(|name| edit(json!({"op":"create","name":name}))["id"].clone());
+    let lock = read(&["dream-lock"]);
+    let key = lock["token"].as_str().unwrap();
+    let start = || read(&["dream-round", "discover", "--start", key]);
+    let finish = |v: &Value| {
+        cli(
+            &dir,
+            &["finish-round", "discover", key],
+            Some(&json!({"token":v["token"],"retry":[]})),
+        )
+    };
+    let mut batch = start();
+    let mention =
+        edit(json!({"op":"link","memory_id":id,"version":1,"entity_id":a}))["mention_id"].clone();
+    assert_eq!(finish(&batch).unwrap_err(), "version_conflict");
+    for op in [
+        json!({"op":"alias_add","id":a,"version":1,"alias":"試作機"}),
+        json!({"op":"merge","id":a,"version":2,"into":b,"reason":"同じ機器"}),
+        json!({"op":"rename","id":b,"version":1,"name":"観測機器"}),
+        json!({"op":"assign","mention_id":mention,"version":1,"entity_id":b}),
+    ] {
+        batch = start();
+        assert_eq!(batch["items"][0]["id"], id);
+        edit(op);
+        assert_eq!(finish(&batch).unwrap_err(), "version_conflict");
+    }
+    let refreshed = start();
+    edit(json!({"op":"rename","id":c,"version":1,"name":"無関係の端末"}));
+    assert_eq!(finish(&refreshed).unwrap()["confirmed"], 1);
+}
+
+#[test]
+fn page_round_revisits_newly_urgent_pages_without_displacing_the_rotation() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let read = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let send = |cmd: &str, v: Value| cli(&dir, &[cmd], Some(&v)).unwrap();
+    let r = send("record", record());
+    let pages:Vec<_>=(0..8).map(|i|json!({"id":Uuid::from_u128(100+i),"version":0,
+        "title":format!("手順{i}"),"sections":[{"version":0,"markdown":format!("屋外で使う手順{i}"),"sources":[{"id":r["id"],"version":1}]}]})).collect();
+    send("wiki-edit", json!({"pages":pages}));
+    let lock = read(&["dream-lock"]);
+    let key = lock["token"].as_str().unwrap();
+    let start = || read(&["dream-round", "pages", "--start", key]);
+    let finish = |retry: Value| {
+        cli(
+            &dir,
+            &["finish-round", "pages", key],
+            Some(&json!({"token":start()["token"],"retry":retry})),
+        )
+        .unwrap()
+    };
+    let mark = |n: usize, result: &str| {
+        let rev = read(&["wiki-review", pages[n]["id"].as_str().unwrap()]);
+        send(
+            "wiki-review",
+            json!({"id":rev["id"],"version":rev["version"],"editorial":{"result":result,"token":rev["token"]}}),
+        );
+    };
+    let ids = || {
+        start()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    let expected = |ns: &[usize]| {
+        ns.iter()
+            .map(|&n| pages[n]["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(), expected(&[0, 1]));
+    mark(0, "checked");
+    mark(1, "checked");
+    finish(json!([]));
+    mark(0, "revise");
+    assert_eq!(ids(), expected(&[2, 3, 0]));
+    mark(2, "checked");
+    mark(3, "checked");
+    finish(json!([1]));
+    assert_eq!(ids(), expected(&[2, 4, 5]));
+    mark(4, "checked");
+    mark(5, "checked");
+    finish(json!([]));
+    mark(0, "checked");
+    mark(6, "revise");
+    assert_eq!(ids(), expected(&[6, 7]));
+}
+
+#[test]
+fn discovery_rechecks_document_versions_and_review_status() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let read = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let register = |name: &str, contents: &str| {
+        std::fs::write(dir.join("sources").join(name), contents).unwrap();
+        read(&["source-register", name])
+    };
+    let doc = register("gear.md", "撮影機材");
+    let id = doc["id"].as_str().unwrap();
+    let mut input = record();
+    input["fact"]["source"]["document"] = json!({"id":id,"version":1});
+    cli(&dir, &["record"], Some(&input)).unwrap();
+    read(&["source-finish", id, "1"]);
+    finish_changes(&dir, &changes(&dir)).unwrap();
+    let lock = read(&["dream-lock"]);
+    let key = lock["token"].as_str().unwrap();
+    let start = || read(&["dream-round", "discover", "--start", key]);
+    let finish = |v: &Value| {
+        cli(
+            &dir,
+            &["finish-round", "discover", key],
+            Some(&json!({"token":v["token"],"retry":[]})),
+        )
+    };
+    let first = start();
+    register("gear.md", "撮影機材と用途");
+    assert_eq!(finish(&first).unwrap_err(), "version_conflict");
+    let pending = start();
+    read(&["source-finish", id, "2"]);
+    assert_eq!(finish(&pending).unwrap_err(), "version_conflict");
+    // 新版の確認後は警告が消えるが、初版の予約は再び有効にはならない。
+    assert_eq!(finish(&first).unwrap_err(), "version_conflict");
+    let reviewed = start();
+    register("other.md", "別資料");
+    assert_eq!(finish(&reviewed).unwrap()["confirmed"], 1);
+}
+
+#[test]
+fn page_round_keeps_previous_deferrals_in_the_extra_slot() {
+    let root = tempfile::tempdir().unwrap();
+    cli(root.path(), &["init", "tree", "editor"], None).unwrap();
+    let dir = root.path().join("tree");
+    let read = |args: &[&str]| cli(&dir, args, None).unwrap();
+    let send = |cmd: &str, v: Value| cli(&dir, &[cmd], Some(&v)).unwrap();
+    let entity = send("entity-edit", json!({"op":"create","name":"観測所"}))["id"].clone();
+    let mut input = record();
+    input["entity_ids"] = json!([entity]);
+    let source = send("record", input.clone())["id"].clone();
+    input["request_id"] = json!(Uuid::new_v4());
+    input["fact"]["text"] = json!("追加の機材");
+    send("record", input);
+    finish_changes(&dir, &changes(&dir)).unwrap();
+    let mut pages: Vec<_> = (0..3).map(|n| json!({
+        "id":Uuid::from_u128(100+n),"title":format!("用途{n}"),"version":0,
+        "sections":[{"id":Uuid::from_u128(200+n),"version":0,"markdown":format!("用途の説明{n}"),
+            "sources":[{"id":source,"version":1}]}]
+    })).collect();
+    pages[2]["sections"][0]["entities"] = json!([entity]);
+    send("wiki-edit", json!({"pages":pages}));
+    let id = pages[2]["id"].as_str().unwrap().to_owned();
+    let review = || read(&["wiki-review", &id]);
+    let ids = || {
+        read(&["dream-round", "pages"])["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    let expected: Vec<_> = pages.iter().map(|p| p["id"].clone()).collect();
+    assert_eq!(ids(), expected[..2]);
+    send(
+        "wiki-review",
+        json!({"id":id,"version":1,
+        "items":[candidate(&review()["review"]["items"][0],"deferred","identity")]}),
+    );
+    assert_eq!(ids(), expected);
+    pages[2]["title"] = json!("観測所での使い分け");
+    pages[2]["version"] = json!(1);
+    pages[2]["sections"][0]["version"] = json!(1);
+    send("wiki-edit", json!({"pages":[pages[2]]}));
+    let updated = review();
+    assert_eq!(updated["review"]["counts"]["deferred"], 0);
+    assert_eq!(updated["review"]["previous_counts"]["deferred"], 1);
+    assert_eq!(ids(), expected);
+}

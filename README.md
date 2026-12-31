@@ -204,6 +204,7 @@ Omit `--dir <data-directory>` to operate on the current working directory.
 | `irminsul inspect <key>` / `search <query>` | Query records, Wiki, history (`--history`), or point-in-time (`--at <RFC3339>`) |
 | `irminsul record` / `correct` | Read one MCP-format JSON payload from stdin and apply it |
 | `irminsul dream-review structure` / `irminsul dream-review reflection` | Inspect links, duplicates and open questions or revisit evidence across time. Each review resumes independently. |
+| `irminsul dream-round <mode>` / `irminsul finish-round` | [Review older records, outstanding editorial decisions and whole articles](docs/runtime.md#記事の巡回) in independent batches. |
 | `irminsul finish-review <mode> <token>` | Confirm the reviewed batch after checking the results and recording the decisions |
 | `irminsul changes --since-last-dream` / `finish-dream <after> <through> <token>` | Fetch changes since the last Dreaming run. Advance the watermark once no Wiki candidates in the batch are unreviewed or require an update. |
 | `irminsul dream-lock [--ttl <s> \| --renew <token>]` / `dream-unlock` | Acquire, extend, or release the cooperative Dreaming lock |

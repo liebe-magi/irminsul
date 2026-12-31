@@ -2,6 +2,7 @@
 pub mod articles;
 pub mod dreaming;
 pub mod entities;
+pub mod headings;
 pub mod model;
 pub mod relations;
 pub mod store;

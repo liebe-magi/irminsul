@@ -39,6 +39,8 @@ irminsul [--dir <data-directory>] <command>    Default: working directory
   wiki-review                                   Apply decisions for one page from stdin
   wiki-history <page-id>                        Read local editorial history, including old text
   wiki-index                                    List topics and page freshness
+  dream-round <discover|decisions|pages> [--start <lock>]   Preview or reserve a rotation batch
+  finish-round <discover|decisions|pages> <lock>            Confirm a batch with JSON on stdin
   wiki-serve --login <tailscale-login> [--listen <addr:port>] [--home <page-uuid>]
                                                 Serve the read-only Wiki behind Tailscale Serve
   wiki-publish                                  Read one Wiki page as JSON from stdin
@@ -102,6 +104,8 @@ pub fn is_command(arg: &str) -> bool {
             | "topic-rename"
             | "alias-remove"
             | "dream-review"
+            | "dream-round"
+            | "finish-round"
             | "finish-review"
             | "changes"
             | "finish-dream"
@@ -448,6 +452,19 @@ pub fn run(args: &[&str]) -> Result<Value, SetupError> {
             store::remove_alias(&mut db, alias, topic)?
         }
         ["dream-review", mode] => dreaming::review(&mut db, mode, None)?,
+        ["dream-round", mode] => return workspace::rounds::run(&dir, &mut db, mode, None, None),
+        ["dream-round", mode, "--start", lock] => {
+            return workspace::rounds::run(&dir, &mut db, mode, Some(lock), None);
+        }
+        ["finish-round", mode, lock] => {
+            return workspace::rounds::run(
+                &dir,
+                &mut db,
+                mode,
+                Some(lock),
+                Some(serde_json::from_reader(io::stdin().lock())?),
+            );
+        }
         ["finish-review", mode, token] => {
             local_actor(&dir)?;
             dreaming::review(&mut db, mode, Some(token))?
